@@ -123,3 +123,66 @@ publish("promotions", promotions_stage, PROMOS_RAW,
         table="promotions",
         comment=describe("Promotions by brand, region and date range.", "one row per promotion_id (latest version)",
                          "bronze promotions CSV"))
+
+
+# ----------------------------------------------------------------------------- transactions
+TXN_RAW = ["transaction_date", "stock_date", "product_id", "customer_id", "store_id", "quantity"]
+TXN_OUT = ["txn_id", "transaction_date", "stock_date", "product_id", "customer_id", "store_id", "quantity", "checkout_type"]
+
+
+def transactions_stage():
+    # qty = the renamed quantity column of the bad-schema file; channel = the column that appears from Sept 1998
+    s = base_stage("transactions", TXN_RAW, extra_raw=("qty", "channel"))
+    s = (s.withColumn("transaction_date", to_date_mdy("_raw_transaction_date"))
+          .withColumn("stock_date", to_date_mdy("_raw_stock_date"))
+          .withColumn("product_id", to_int("_raw_product_id"))
+          .withColumn("customer_id", to_int("_raw_customer_id"))
+          .withColumn("store_id", to_int("_raw_store_id"))
+          .withColumn("quantity", to_int("_raw_quantity"))
+          .withColumn("checkout_type", F.upper(F.col("_raw_channel")))
+          .withColumn("_renamed_column_seen", F.col("_raw_quantity").isNull() & F.col("_raw_qty").isNotNull())
+          .withColumn("txn_id", row_hash(*[F.col(f"_raw_{c}") for c in TXN_RAW])))
+    s = known_flag(s, "product_id", dlt.read("products"), "product_id", "_product_known")
+    s = known_flag(s, "store_id", dlt.read("stores"), "store_id", "_store_known")
+    return known_flag(s, "customer_id", dlt.read("customers_changes"), "customer_id", "_customer_known")
+
+
+publish("transactions", transactions_stage, TXN_RAW,
+        project=lambda d: d.select(*TXN_OUT, *LINEAGE),
+        table="transactions",
+        comment=describe("Historical in-store sales lines.", "one row per store sales line (txn_id)",
+                         "bronze transactions CSV (ADLS)", "Online orders are in silver.online_orders."))
+
+
+# ----------------------------------------------------------------------------- returns
+RET_RAW = ["return_date", "product_id", "store_id", "quantity", "return_reason"]
+RET_OUT = ["return_id", "return_date", "product_id", "store_id", "quantity", "return_reason"]
+
+
+def returns_stage():
+    s = base_stage("returns", RET_RAW)
+    s = (s.withColumn("return_date", to_date_mdy("_raw_return_date"))
+          .withColumn("product_id", to_int("_raw_product_id"))
+          .withColumn("store_id", to_int("_raw_store_id"))
+          .withColumn("quantity", to_int("_raw_quantity"))
+          .withColumn("return_reason_raw", F.col("_raw_return_reason"))
+          .withColumn("return_id", row_hash(*[F.col(f"_raw_{c}") for c in RET_RAW])))
+    s = known_flag(s, "product_id", dlt.read("products"), "product_id", "_product_known")
+    s = known_flag(s, "store_id", dlt.read("stores"), "store_id", "_store_known")
+    sales = (dlt.read("transactions").groupBy("product_id", "store_id")
+             .agg(F.min("transaction_date").alias("first_sale_date"), F.sum("quantity").alias("sold_qty")))
+    return s.join(F.broadcast(sales), ["product_id", "store_id"], "left")
+
+
+def _returns_project(d):
+    known = ", ".join("'" + r + "'" for r in KNOWN_RETURN_REASONS)
+    reason = F.expr(f"CASE WHEN return_reason_raw IS NOT NULL AND upper(return_reason_raw) IN ({known}) "
+                    f"THEN upper(return_reason_raw) ELSE 'UNKNOWN' END").alias("return_reason")
+    return d.select(*[c for c in RET_OUT if c != "return_reason"], reason, *LINEAGE)
+
+
+publish("returns", returns_stage, RET_RAW,
+        project=_returns_project,
+        table="returns",
+        comment=describe("Returned items by store and day.", "one row per return line (return_id)", "bronze returns CSV",
+                         "return_reason is UPPER case; blank or unknown reasons are stored as UNKNOWN."))
