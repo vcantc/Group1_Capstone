@@ -498,6 +498,9 @@ def silver_ref(name):
     return _spark().read.table(f"{source_catalog()}.silver.{name}")
 
 
+DEDUPE_STREAMING = True   # unit tests on plain DataFrames switch this off
+
+
 def dedupe_events(df):
     """One row per event_id. A streaming read uses a watermark so state stays small; a batch read (unit tests) does not.
 
@@ -509,7 +512,7 @@ def dedupe_events(df):
     out = (df.withColumn("_dedupe_key", key)
              .withColumn("_event_time_capped", F.coalesce(F.least(F.col("event_timestamp"), F.col("_kafka_timestamp")),
                                                           F.col("_kafka_timestamp"))))
-    if out.isStreaming:
+    if DEDUPE_STREAMING:
         return (out.withWatermark("_event_time_capped", WATERMARK).dropDuplicatesWithinWatermark(["_dedupe_key"]))
     return out.dropDuplicates(["_dedupe_key"])
 
