@@ -39,9 +39,10 @@ CUST_RAW = ["customer_id", "customer_acct_num", "first_name", "last_name", "cust
 CUST_TEXT = ["customer_acct_num", "first_name", "last_name", "customer_address", "customer_city",
              "customer_state_province", "customer_postal_code", "customer_country", "marital_status", "yearly_income",
              "gender", "education", "member_card", "occupation", "homeowner", "email", "phone"]
-CUST_OUT = ["customer_id", *CUST_TEXT[:9], "birthdate", "marital_status", "yearly_income", "gender", "total_children",
-            "num_children_at_home", "education", "acct_open_date", "member_card", "occupation", "homeowner", "email",
-            "phone", "last_modified"]
+CUST_OUT = ["customer_id", "customer_acct_num", "first_name", "last_name", "customer_address", "customer_city",
+            "customer_state_province", "customer_postal_code", "customer_country", "birthdate", "marital_status",
+            "yearly_income", "gender", "total_children", "num_children_at_home", "education", "acct_open_date",
+            "member_card", "occupation", "homeowner", "email", "phone", "last_modified"]
 
 
 def customers_stage():
