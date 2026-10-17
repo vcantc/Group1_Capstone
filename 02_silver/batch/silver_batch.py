@@ -102,19 +102,16 @@ def promotions_stage():
     brands = dlt.read("products").select("product_brand").where("product_brand IS NOT NULL")
     s = known_flag(s, "product_brand", brands, "product_brand", "_brand_known")
     # overlap with an earlier promotion (lower id) for the same brand and region
+    s = s.withColumn("_row_key", F.concat_ws("|", *[F.coalesce(F.col(f"_raw_{c}"), F.lit("")) for c in PROMOS_RAW]))
     o = s.select(F.col("promotion_id").alias("_o_id"), F.col("product_brand").alias("_o_brand"),
                  F.col("sales_region").alias("_o_region"), F.col("start_date").alias("_o_start"),
                  F.col("end_date").alias("_o_end"))
-    cond = ((s["product_brand"] == o["_o_brand"]) & (s["sales_region"].eqNullSafe(o["_o_region"]))
-            & (s["promotion_id"] > o["_o_id"]) & (s["start_date"] <= o["_o_end"]) & (s["end_date"] >= o["_o_start"]))
-    hit = (s.join(o, cond).select(s["_raw_promotion_id"].alias("_hit_raw_id"), s["_raw_start_date"].alias("_hit_raw_start"),
-                                  s["_raw_product_brand"].alias("_hit_raw_brand"), s["_raw_sales_region"].alias("_hit_raw_region"))
-           .distinct().withColumn("_hit", F.lit(True)))
-    j = s.join(hit, (s["_raw_promotion_id"].eqNullSafe(hit["_hit_raw_id"])) & (s["_raw_start_date"].eqNullSafe(hit["_hit_raw_start"]))
-               & (s["_raw_product_brand"].eqNullSafe(hit["_hit_raw_brand"])) & (s["_raw_sales_region"].eqNullSafe(hit["_hit_raw_region"])),
-               "left")
-    return (j.withColumn("_overlaps_earlier_promo", F.coalesce(F.col("_hit"), F.lit(False)))
-             .drop("_hit", "_hit_raw_id", "_hit_raw_start", "_hit_raw_brand", "_hit_raw_region"))
+    cond = ((F.col("product_brand") == F.col("_o_brand")) & (F.col("sales_region").eqNullSafe(F.col("_o_region")))
+            & (F.col("promotion_id") > F.col("_o_id")) & (F.col("start_date") <= F.col("_o_end"))
+            & (F.col("end_date") >= F.col("_o_start")))
+    hit = s.join(o, cond).groupBy(F.col("_row_key").alias("_hit_key")).agg(F.max(F.lit(True)).alias("_hit"))
+    j = s.join(hit, F.col("_row_key") == F.col("_hit_key"), "left")
+    return j.withColumn("_overlaps_earlier_promo", F.coalesce(F.col("_hit"), F.lit(False)))
 
 
 publish("promotions", promotions_stage, PROMOS_RAW,
