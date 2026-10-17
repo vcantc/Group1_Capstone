@@ -21,6 +21,7 @@ from rules import (KNOWN_RETURN_REASONS, base_stage, describe, keep_one_per_key,
                    to_date_mdy, to_decimal, to_int)
 
 LINEAGE = ["_source_file", "_ingested_at", "_dq_flags"]
+FILE_LINEAGE = [F.col("_source_file").alias("source_file"), "_ingested_at", "_dq_flags"]   # contract name for the file-based facts
 
 
 # ----------------------------------------------------------------------------- calendar
@@ -145,7 +146,7 @@ def transactions_stage():
 
 
 publish("transactions", transactions_stage, TXN_RAW,
-        project=lambda d: d.select(*TXN_OUT, *LINEAGE),
+        project=lambda d: d.select(*TXN_OUT, *FILE_LINEAGE),
         table="transactions",
         comment=describe("Historical in-store sales lines.", "one row per store sales line (txn_id)",
                          "bronze transactions CSV (ADLS)", "Online orders are in silver.online_orders."))
@@ -175,7 +176,7 @@ def _returns_project(d):
     known = ", ".join("'" + r + "'" for r in KNOWN_RETURN_REASONS)
     reason = F.expr(f"CASE WHEN return_reason_raw IS NOT NULL AND upper(return_reason_raw) IN ({known}) "
                     f"THEN upper(return_reason_raw) ELSE 'UNKNOWN' END").alias("return_reason")
-    return d.select(*[c for c in RET_OUT if c != "return_reason"], reason, *LINEAGE)
+    return d.select(*[c for c in RET_OUT if c != "return_reason"], reason, *FILE_LINEAGE)
 
 
 publish("returns", returns_stage, RET_RAW,
