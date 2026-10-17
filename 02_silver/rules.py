@@ -272,3 +272,115 @@ def expectation_dict(dataset, action):
 def catalogue_rows():
     """Rows for the rule catalogue (requirements 41 to 43): dataset, rule, dimension, action, defect, description."""
     return [(ds, r.name, r.dimension, r.action, r.defect, r.description) for ds, rs in RULES.items() for r in rs]
+
+
+# ---------------------------------------------------------------------------
+# Applying rules to a staged DataFrame
+# ---------------------------------------------------------------------------
+def _failed(rule):
+    """Column that holds the rule name when the rule fails (NULL counts as failed), else NULL."""
+    return F.when(~F.coalesce(F.expr(rule.expr), F.lit(False)), F.lit(rule.name))
+
+
+def add_checks(df, dataset):
+    """Adds _fail_reasons (array of quarantine rule names that failed) and _dq_flags (comma list of warn rules)."""
+    q = [_failed(r) for r in rules_of(dataset, QUARANTINE)]
+    w = [_failed(r) for r in rules_of(dataset, WARN)]
+    out = df.withColumn("_fail_reasons", F.filter(F.array(*q), lambda x: x.isNotNull()) if q else F.array().cast("array<string>"))
+    if w:
+        flags = F.concat_ws(",", *w)
+        out = out.withColumn("_dq_flags", F.when(flags == "", F.lit(None).cast("string")).otherwise(flags))
+    else:
+        out = out.withColumn("_dq_flags", F.lit(None).cast("string"))
+    return out
+
+
+def quarantine_frame(staged, dataset, raw_cols):
+    """Rows that failed at least one quarantine rule, in one common layout for every dataset."""
+    # batch datasets: JSON of the raw string columns; Kafka: the original message text
+    raw_record = (F.col("_raw_payload") if raw_cols is None
+                  else F.to_json(F.struct(*[F.col(f"_raw_{c}").alias(c) for c in raw_cols])))
+    return (staged.filter(F.size("_fail_reasons") > 0)
+            .select(F.lit(dataset).alias("dataset"),
+                    F.col("_fail_reasons").alias("reasons"),
+                    F.array_join("_fail_reasons", ",").alias("reason"),
+                    raw_record.alias("raw_record"),
+                    (F.col("_source_file") if "_source_file" in staged.columns
+                     else F.concat_ws("/", F.col("_kafka_topic"), F.col("_kafka_partition").cast("string"),
+                                      F.col("_kafka_offset").cast("string"))).alias("source_file"),
+                    F.col("_ingested_at").alias("ingested_at")))
+
+
+# ---------------------------------------------------------------------------
+# Safe typing helpers: a bad value becomes NULL (and a rule catches it); nothing ever raises.
+# ---------------------------------------------------------------------------
+def raw(df, name):
+    """String column, trimmed, blank -> NULL. Missing column -> NULL (Bronze schemas can grow)."""
+    col = F.col(name).cast("string") if name in df.columns else F.lit(None).cast("string")
+    t = F.trim(col)
+    return F.when(t == "", F.lit(None).cast("string")).otherwise(t)
+
+
+def to_int(c):
+    return F.expr(f"try_cast({c} AS INT)")
+
+
+def to_decimal(c, precision=10, scale=2):
+    return F.expr(f"try_cast({c} AS DECIMAL({precision},{scale}))")
+
+
+def to_double(c):
+    return F.expr(f"try_cast({c} AS DOUBLE)")
+
+
+def to_date_mdy(c):
+    return F.expr(f"CAST(try_to_timestamp({c}, 'M/d/yyyy') AS DATE)")
+
+
+def to_date_iso(c):
+    return F.expr(f"CAST(try_to_timestamp({c}, 'yyyy-MM-dd') AS DATE)")
+
+
+def to_date_any(c):
+    """ISO first, then M/d/yyyy (Mongo documents may carry either)."""
+    return F.coalesce(F.expr(f"CAST(try_to_timestamp({c}, 'yyyy-MM-dd') AS DATE)"), F.expr(f"CAST(try_to_timestamp({c}, 'M/d/yyyy') AS DATE)"))
+
+
+def to_ts(c):
+    return F.expr(f"try_cast({c} AS TIMESTAMP)")
+
+
+def to_bool01(c):
+    return F.expr(f"CASE WHEN lower({c}) IN ('1','true') THEN TRUE WHEN lower({c}) IN ('0','false') THEN FALSE END")
+
+
+def require_columns(df, cols, table):
+    """Contract check at pipeline build time: a missing required Bronze column stops the update with a clear message."""
+    missing = [c for c in cols if c not in df.columns]
+    if missing:
+        raise ValueError(f"Bronze contract broken for {table}: missing required column(s) {missing}")
+
+
+def row_hash(*cols):
+    return F.sha2(F.concat_ws("|", *[F.coalesce(c, F.lit("")) for c in cols]), 256)
+
+
+def drop_exact_duplicates(df, raw_cols, order=("_ingested_at", "_source_file")):
+    """Keeps the earliest copy of rows whose raw values are all identical."""
+    w = Window.partitionBy(*[f"_raw_{c}" for c in raw_cols]).orderBy(*order)
+    return df.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn")
+
+
+def keep_one_per_key(df, key_cols, latest=True):
+    """Keeps the latest (or the first) row per business key, by Bronze ingestion order."""
+    order = [F.col("_ingested_at").desc(), F.col("_source_file").desc()] if latest else [F.col("_ingested_at").asc(), F.col("_source_file").asc()]
+    w = Window.partitionBy(*key_cols).orderBy(*order)
+    return df.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn")
+
+
+def known_flag(df, key, ref_df, ref_key, flag):
+    """Adds a boolean column: does df[key] exist in ref_df[ref_key]? (NULL keys give FALSE)"""
+    keys = (ref_df.select(F.col(ref_key).alias("_ref_key")).where(F.col("_ref_key").isNotNull()).distinct()
+            .withColumn("_ref_hit", F.lit(True)))
+    joined = df.join(F.broadcast(keys), df[key] == keys["_ref_key"], "left")
+    return joined.withColumn(flag, F.coalesce(F.col("_ref_hit"), F.lit(False))).drop("_ref_key", "_ref_hit")
