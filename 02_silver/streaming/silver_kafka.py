@@ -52,3 +52,22 @@ publish_stream("online_orders", orders_stage,
                comment=describe("Validated online order events (placed and cancelled).",
                                 "one row per event_id", "bronze Kafka topic online_orders",
                                 "Duplicates removed within a 1 hour watermark; event_timestamp is event time, _kafka_timestamp is arrival time."))
+
+
+# ----------------------------------------------------------------------------- inventory events
+INV_COLS = ["event_id", "event_type", "event_timestamp", "event_date", "store_id", "product_id", "quantity_change",
+            "reason_code"]
+
+
+def inventory_stage():
+    s = dedupe_events(bronze_stream("inventory_events")).withColumn("event_date", F.to_date("event_timestamp"))
+    s = known_flag(s, "store_id", silver_ref("stores"), "store_id", "_store_known")
+    return known_flag(s, "product_id", silver_ref("products"), "product_id", "_product_known")
+
+
+publish_stream("inventory_events", inventory_stage,
+               project=lambda d: d.select(*INV_COLS, *KAFKA_LINEAGE),
+               table="inventory_events",
+               comment=describe("Validated store inventory movements (restock, adjustment, write-off).",
+                                "one row per event_id", "bronze Kafka topic store_inventory_events",
+                                "quantity_change is signed: positive adds stock, negative removes stock."))
