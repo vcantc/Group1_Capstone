@@ -101,3 +101,11 @@ publish("products", products_stage, PROD_RAW,
         table="products",
         comment=describe("Current product master data.", "one row per product_id (latest version)",
                          "bronze MongoDB products", "recyclable and low_fat are BOOLEAN. Cost and margin columns are FINANCIAL."))
+
+
+# ----------------------------------------------------------------------------- rule catalogue
+@dlt.table(name="logging.rule_catalogue",
+           comment="Every data quality rule applied in Silver: dataset, rule, dimension, action, defect code, description.")
+def rule_catalogue():
+    schema = StructType([StructField(n, StringType()) for n in ("dataset", "rule_name", "dimension", "action", "defect_code", "description")])
+    return SparkSession.getActiveSession().createDataFrame(catalogue_rows(), schema)
