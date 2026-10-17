@@ -384,3 +384,93 @@ def known_flag(df, key, ref_df, ref_key, flag):
             .withColumn("_ref_hit", F.lit(True)))
     joined = df.join(F.broadcast(keys), df[key] == keys["_ref_key"], "left")
     return joined.withColumn(flag, F.coalesce(F.col("_ref_hit"), F.lit(False))).drop("_ref_key", "_ref_hit")
+
+# ---------------------------------------------------------------------------
+# Pipeline glue (needs the dlt module, imported inside the functions so the rest of this file runs in plain unit tests)
+# Pipeline setting used: source_catalog = catalog that holds the bronze schema (default capstone_db_ws).
+# ---------------------------------------------------------------------------
+from pyspark.sql import SparkSession
+
+
+def _spark():
+    return SparkSession.getActiveSession()
+
+
+def source_catalog():
+    return _spark().conf.get("source_catalog", "capstone_db_ws")
+
+
+def bronze(dataset):
+    """Reads the Bronze table of a dataset as a batch DataFrame (the Silver table becomes a materialized view)."""
+    return _spark().read.table(f"{source_catalog()}.bronze.{BRONZE_TABLES[dataset]}")
+
+
+def checks(dataset):
+    import dlt
+    """Attaches the dataset's rules as pipeline expectations: fail stops the update, quarantine drops the row,
+    warn keeps it and only counts the failure. The same rule dictionary builds the quarantine table."""
+    def decorate(fn):
+        for action, decorator in ((FAIL, dlt.expect_all_or_fail), (QUARANTINE, dlt.expect_all_or_drop), (WARN, dlt.expect_all)):
+            rules = expectation_dict(dataset, action)
+            if rules:
+                fn = decorator(rules)(fn)
+        return fn
+    return decorate
+
+
+def describe(purpose, grain, source, extra=""):
+    """Table comment with purpose, grain, owner, source and quality expectation (project rule)."""
+    return f"Purpose: {purpose} Grain: {grain} Source: {source} Owner: Silver team. Quality: rules in rules.py. {extra}".strip()
+
+
+def base_stage(dataset, raw_cols, extra_raw=()):
+    """Bronze rows as trimmed strings (_raw_<col>), lineage columns, and exact duplicates removed.
+
+    Missing required Bronze columns stop the update with a clear message (broken contract).
+    Bad VALUES never stop anything: they become NULL later and a rule catches them."""
+    b = bronze(dataset)
+    require_columns(b, list(raw_cols) + ["_ingested_at"], f"bronze {dataset}")
+    if "_source_file" in b.columns:
+        src = F.col("_source_file")
+    else:  # MongoDB Bronze has no file; use the system and batch as the "source"
+        parts = [F.col(c) for c in ("_source_system", "_batch_id") if c in b.columns]
+        src = F.concat_ws("/", *parts) if parts else F.lit(dataset)
+    cols = [raw(b, c).alias(f"_raw_{c}") for c in list(raw_cols) + list(extra_raw)]
+    cols += [raw(b, "_rescued_data").alias("_rescued_data"), src.alias("_source_file"), F.col("_ingested_at")]
+    return drop_exact_duplicates(b.select(*cols), raw_cols)
+
+
+def publish(dataset, stage, raw_cols, project, table, comment, keep=None):
+    import dlt
+    """Registers the four objects every Silver table needs.
+
+    {dataset}_stage        view: typed rows + helper columns + _fail_reasons + _dq_flags
+    {dataset}_checked      temporary table: the rules as pipeline expectations (this is where the metrics come from)
+    {table}                clean table: rows with no failed quarantine rule, projected to the final columns
+    quarantine.{table}     quarantine table: the failed rows with reasons and the raw record
+    keep: optional function(df) -> df applied to GOOD rows only (e.g. keep the latest version per key)
+    """
+    stage_name, checked_name = f"{dataset}_stage", f"{dataset}_checked"
+
+    @dlt.view(name=stage_name)
+    def _stage():
+        return add_checks(stage(), dataset)
+
+    @dlt.table(name=checked_name, temporary=True, comment=f"Rule evaluation for {dataset}; not published.")
+    @checks(dataset)
+    def _checked():
+        return dlt.read(stage_name)
+
+    @dlt.table(name=table, comment=comment, table_properties={"quality": "silver"})
+    def _clean():
+        good = dlt.read(checked_name).filter(F.size("_fail_reasons") == 0)
+        if keep is not None:
+            good = keep(good)
+        return project(good)
+
+    @dlt.table(name=f"quarantine.{table}",
+               comment=f"Rows rejected from silver.{table}, with the failed rule names and the raw record. "
+                       f"Contains personal data: engineers only. Owner: Silver team.",
+               table_properties={"quality": "quarantine"})
+    def _quarantine():
+        return quarantine_frame(dlt.read(stage_name), dataset, raw_cols)
