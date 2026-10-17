@@ -1,0 +1,274 @@
+"""Shared Silver rules and helpers (used by silver_batch.py and silver_mongo.py).
+
+Why this file exists
+--------------------
+Every Silver table needs each quality rule twice: once to keep good rows (an expectation) and once,
+inverted, to catch bad rows for the quarantine table. Writing the rule once, here, as data guarantees
+that the clean table and its quarantine table can never disagree.
+
+A rule is a SQL boolean expression that is TRUE for a GOOD row. NULL counts as a failure.
+Each rule has an action:
+  warn        keep the row, record the failure in the pipeline metrics and in the _dq_flags column
+  quarantine  drop the row from the clean table and write it to quarantine.<dataset>
+  fail        stop the pipeline update (reserved for broken contracts with Bronze, not for bad values)
+
+Only plain pyspark.sql functions are used here, so this file also runs in local unit tests.
+"""
+from dataclasses import dataclass
+
+from pyspark.sql import Column, DataFrame, Window
+from pyspark.sql import functions as F
+
+# ---------------------------------------------------------------------------
+# Names of the Bronze tables the Silver pipelines read (schema "bronze").
+# The team is renaming Bronze tables; change the right-hand side here and nothing else.
+# ---------------------------------------------------------------------------
+BRONZE_TABLES = {
+    "transactions": "bronze_transactions",
+    "returns": "bronze_returns",
+    "calendar": "bronze_calendar",
+    "stores": "bronze_stores",
+    "regions": "bronze_regions",
+    "promotions": "bronze_promotions",
+    "customers": "bronze_customers",
+    "products": "bronze_products",
+    "online_orders": "bronze_online_orders",         # Kafka topic online_orders
+    "inventory_events": "bronze_store_inventory_events",   # Kafka topic store_inventory_events
+}
+
+WARN, QUARANTINE, FAIL = "warn", "quarantine", "fail"
+
+# Reference lists used by validity rules (business reference data, not secrets)
+KNOWN_COUNTRIES = ("USA", "Canada", "Mexico")
+KNOWN_MEMBER_CARDS = ("Bronze", "Silver", "Golden", "Normal")
+KNOWN_RETURN_REASONS = ("DAMAGED", "EXPIRED", "QUALITY", "WRONG_ITEM", "CHANGED_MIND")
+KNOWN_SALES_REGIONS = ("Canada West", "Central West", "Mexico Central", "Mexico South",
+                       "Mexico West", "North West", "South West")
+MAX_PLAUSIBLE_QUANTITY = 100
+KNOWN_PAYMENT_METHODS = ("CARD", "PAYPAL", "GIFT_CARD", "BANK_TRANSFER")
+KNOWN_ORDER_EVENTS = ("ORDER_PLACED", "ORDER_CANCELLED")
+KNOWN_INVENTORY_EVENTS = ("RESTOCK", "ADJUSTMENT", "WRITE_OFF")
+WATERMARK = "1 hour"             # how long Kafka duplicate keys are remembered
+LATE_SECONDS = 15 * 60           # an event that reaches Kafka more than 15 minutes after its event time is "late"
+
+
+def _sql_list(values):
+    return ", ".join("'" + v.replace("'", "''") + "'" for v in values)
+
+
+@dataclass(frozen=True)
+class Rule:
+    name: str
+    expr: str          # SQL boolean, TRUE = good row
+    action: str        # warn | quarantine | fail
+    dimension: str     # completeness | validity | uniqueness | consistency | referential integrity | contract
+    defect: str        # planted defect code(s) this rule is meant to catch, "" if none
+    description: str
+
+
+def _r(name, expr, action, dimension, defect, description):
+    return Rule(name, expr, action, dimension, defect, description)
+
+
+# Every dataset also gets this contract rule: Bronze lineage columns must exist.
+def _contract(ds):
+    return _r(f"{ds}_bronze_lineage_present", "_ingested_at IS NOT NULL", FAIL, "contract", "",
+              "Bronze must provide the ingestion timestamp; without it lineage is broken, so stop the update")
+
+
+RULES = {
+    "transactions": [
+        _contract("transactions"),
+        _r("txn_date_valid", "transaction_date IS NOT NULL", QUARANTINE, "validity", "txn_bad_date",
+           "transaction_date must parse as M/d/yyyy"),
+        _r("txn_date_not_future", "transaction_date IS NULL OR transaction_date <= current_date()", QUARANTINE,
+           "validity", "txn_future_date", "transaction_date cannot be in the future"),
+        _r("txn_keys_present", "product_id IS NOT NULL AND customer_id IS NOT NULL AND store_id IS NOT NULL",
+           QUARANTINE, "completeness", "txn_blank_key", "product_id, customer_id and store_id are required integers"),
+        _r("txn_quantity_positive", "quantity > 0", QUARANTINE, "validity", "txn_qty_nonpositive",
+           "quantity must be a positive integer"),
+        _r("txn_product_known", "product_id IS NULL OR _product_known", QUARANTINE, "referential integrity",
+           "txn_unknown_fk", "product_id must exist in silver.products"),
+        _r("txn_store_known", "store_id IS NULL OR _store_known", QUARANTINE, "referential integrity",
+           "txn_unknown_fk", "store_id must exist in silver.stores"),
+        _r("txn_customer_known", "customer_id IS NULL OR _customer_known", QUARANTINE, "referential integrity",
+           "txn_unknown_fk", "customer_id must exist in silver.customers_changes"),
+        _r("txn_schema_contract", "NOT _renamed_column_seen", QUARANTINE, "contract", "txn_bad_schema_file",
+           "rows from a file whose quantity column was renamed (qty) cannot be trusted"),
+        _r("txn_not_rescued", "_rescued_data IS NULL", QUARANTINE, "validity", "txn_bad_date",
+           "values that did not fit the schema were rescued by Auto Loader"),
+        _r("txn_checkout_type_valid", "checkout_type IS NULL OR checkout_type IN ('STORE','SELF_CHECKOUT')", WARN,
+           "validity", "", "checkout_type must be STORE or SELF_CHECKOUT when present (column exists from Sept 1998)"),
+        _r("txn_quantity_plausible", f"quantity IS NULL OR quantity <= {MAX_PLAUSIBLE_QUANTITY}", WARN,
+           "validity", "txn_qty_huge", f"quantity above {MAX_PLAUSIBLE_QUANTITY} is unusual for one line"),
+        _r("txn_stock_not_after_sale", "stock_date IS NULL OR transaction_date IS NULL OR stock_date <= transaction_date",
+           WARN, "consistency", "txn_stock_after_sale", "stock_date should not be later than transaction_date"),
+    ],
+    "returns": [
+        _contract("returns"),
+        _r("ret_date_valid", "return_date IS NOT NULL", QUARANTINE, "validity", "", "return_date must parse as M/d/yyyy"),
+        _r("ret_date_not_future", "return_date IS NULL OR return_date <= current_date()", QUARANTINE, "validity", "",
+           "return_date cannot be in the future"),
+        _r("ret_keys_present", "product_id IS NOT NULL AND store_id IS NOT NULL", QUARANTINE, "completeness", "",
+           "product_id and store_id are required integers"),
+        _r("ret_quantity_positive", "quantity > 0", QUARANTINE, "validity", "ret_qty_nonpositive",
+           "quantity must be a positive integer"),
+        _r("ret_product_known", "product_id IS NULL OR _product_known", QUARANTINE, "referential integrity",
+           "ret_unknown_fk", "product_id must exist in silver.products"),
+        _r("ret_store_known", "store_id IS NULL OR _store_known", QUARANTINE, "referential integrity",
+           "ret_unknown_fk", "store_id must exist in silver.stores"),
+        _r("ret_not_before_first_sale", "first_sale_date IS NULL OR return_date IS NULL OR return_date >= first_sale_date",
+           QUARANTINE, "consistency", "ret_before_sale", "an item cannot be returned before it was first sold at that store"),
+        _r("ret_not_rescued", "_rescued_data IS NULL", QUARANTINE, "validity", "",
+           "values that did not fit the schema were rescued by Auto Loader"),
+        _r("ret_has_matching_sale", "first_sale_date IS NOT NULL OR NOT (_product_known AND _store_known)", WARN,
+           "consistency", "ret_no_matching_sale", "the product was never sold at the store"),
+        _r("ret_quantity_within_sold", "sold_qty IS NULL OR quantity IS NULL OR quantity <= sold_qty", WARN,
+           "consistency", "ret_qty_exceeds_sold", "returned quantity exceeds everything ever sold at that store"),
+        _r("ret_reason_present", "return_reason_raw IS NOT NULL", WARN, "completeness", "ret_reason_missing",
+           "return_reason is blank; stored as UNKNOWN"),
+        _r("ret_reason_known", f"return_reason_raw IS NULL OR upper(return_reason_raw) IN ({_sql_list(KNOWN_RETURN_REASONS)})",
+           WARN, "validity", "ret_reason_unknown", "return_reason is not in the allowed list; stored as UNKNOWN"),
+    ],
+    "calendar": [
+        _contract("calendar"),
+        _r("cal_date_valid", "`date` IS NOT NULL", QUARANTINE, "validity", "cal_unparseable_date",
+           "date must parse as M/d/yyyy"),
+    ],
+    "regions": [
+        _contract("regions"),
+        _r("region_id_valid", "region_id IS NOT NULL", QUARANTINE, "completeness", "", "region_id is a required integer"),
+        _r("region_sales_region_present", "sales_region IS NOT NULL", QUARANTINE, "completeness",
+           "region_blank_sales_region", "sales_region is required"),
+        _r("region_sales_region_known", f"sales_region IS NULL OR sales_region IN ({_sql_list(KNOWN_SALES_REGIONS)})",
+           WARN, "referential integrity", "region_unmapped_sales_region", "sales_region is not in the approved list"),
+    ],
+    "stores": [
+        _contract("stores"),
+        _r("store_id_valid", "store_id IS NOT NULL", QUARANTINE, "completeness", "", "store_id is a required integer"),
+        _r("store_region_known", "_region_known", QUARANTINE, "referential integrity", "store_unknown_region",
+           "region_id must exist in silver.regions"),
+        _r("store_area_consistent", "grocery_sqft IS NULL OR total_sqft IS NULL OR grocery_sqft <= total_sqft", WARN,
+           "consistency", "store_area_inconsistent", "grocery_sqft cannot exceed total_sqft"),
+        _r("store_dates_consistent", "first_opened_date IS NULL OR last_remodel_date IS NULL OR first_opened_date <= last_remodel_date",
+           WARN, "consistency", "store_dates_inconsistent", "first_opened_date cannot be after last_remodel_date"),
+        _r("store_phone_valid", "store_phone IS NULL OR store_phone RLIKE '^[0-9]{3}-[0-9]{3}-[0-9]{4}$'", WARN,
+           "validity", "store_bad_phone", "store_phone must look like 999-999-9999"),
+    ],
+    "promotions": [
+        _contract("promotions"),
+        _r("promo_id_valid", "promotion_id IS NOT NULL", QUARANTINE, "completeness", "", "promotion_id is a required integer"),
+        _r("promo_dates_ordered", "start_date IS NOT NULL AND end_date IS NOT NULL AND end_date >= start_date", QUARANTINE,
+           "validity", "promo_end_before_start", "end_date must not be before start_date"),
+        _r("promo_discount_valid", "discount_pct > 0 AND discount_pct <= 100", QUARANTINE, "validity", "promo_bad_discount",
+           "discount_pct must be above 0 and at most 100"),
+        _r("promo_brand_known", "_brand_known", WARN, "referential integrity", "promo_unknown_brand",
+           "product_brand must exist in silver.products"),
+        _r("promo_no_overlap", "NOT _overlaps_earlier_promo", WARN, "consistency", "promo_overlap",
+           "same brand, overlapping dates and region as an earlier promotion"),
+    ],
+    "customers_changes": [
+        _contract("customers_changes"),
+        _r("cust_id_valid", "customer_id IS NOT NULL", QUARANTINE, "completeness", "cust_blank_id",
+           "customer_id is a required integer"),
+        _r("cust_last_modified_valid", "last_modified IS NOT NULL", QUARANTINE, "validity", "",
+           "last_modified is needed to order the versions"),
+        _r("cust_children_numeric", "total_children IS NOT NULL AND num_children_at_home IS NOT NULL", QUARANTINE,
+           "validity", "cust_wrong_type", "children counts must be integers"),
+        _r("cust_country_known", f"customer_country IN ({_sql_list(KNOWN_COUNTRIES)})", QUARANTINE, "validity",
+           "cust_unknown_country", "customer_country must be USA, Canada or Mexico"),
+        _r("cust_birthdate_plausible", "birthdate IS NULL OR (birthdate >= DATE'1900-01-01' AND birthdate <= current_date())",
+           WARN, "validity", "cust_bad_birthdate", "birthdate must be between 1900 and today"),
+        _r("cust_email_valid", "email IS NULL OR email RLIKE '^[^@\\\\s]+@[^@\\\\s]+\\\\.[A-Za-z]{2,}$'", WARN, "validity",
+           "cust_bad_email", "email must look like name@domain.tld"),
+        _r("cust_contact_present", "email IS NOT NULL AND phone IS NOT NULL", WARN, "completeness",
+           "cust_missing_contact", "email and phone should both be present"),
+        _r("cust_member_card_valid", f"member_card IS NULL OR member_card IN ({_sql_list(KNOWN_MEMBER_CARDS)})", WARN,
+           "validity", "cust_bad_member_card", "member_card must be Bronze, Silver, Golden or Normal"),
+        _r("cust_open_after_birth", "acct_open_date IS NULL OR birthdate IS NULL OR acct_open_date >= birthdate", WARN,
+           "consistency", "cust_open_before_birth", "account cannot be opened before the customer was born"),
+    ],
+    "products": [
+        _contract("products"),
+        _r("prod_id_valid", "product_id IS NOT NULL", QUARANTINE, "completeness", "prod_blank_id",
+           "product_id is a required integer"),
+        _r("prod_last_modified_valid", "last_modified IS NOT NULL", QUARANTINE, "validity", "",
+           "last_modified is needed to pick the current version"),
+        _r("prod_price_positive", "product_retail_price > 0", QUARANTINE, "validity", "prod_bad_price",
+           "product_retail_price must be above 0"),
+        _r("prod_cost_not_above_price", "product_cost IS NULL OR product_retail_price IS NULL OR product_cost <= product_retail_price",
+           WARN, "consistency", "prod_cost_above_price", "cost should not exceed retail price"),
+        _r("prod_brand_category_present", "product_brand IS NOT NULL AND product_category IS NOT NULL", WARN,
+           "completeness", "prod_blank_brand_or_category", "brand and category should be present"),
+        _r("prod_weight_non_negative", "product_weight IS NULL OR product_weight >= 0", WARN, "validity",
+           "prod_negative_weight", "product_weight cannot be negative"),
+        _r("prod_sku_unique", "product_sku IS NULL OR product_id IS NULL OR _sku_min_product_id = product_id", WARN,
+           "uniqueness", "prod_duplicate_sku", "a SKU already belongs to a lower product_id"),
+    ],
+}
+
+
+def _stream_common(ds):
+    return [
+        _contract(ds),
+        _r(f"{ds}_json_valid", "_is_valid_json", QUARANTINE, "validity", "malformed_json",
+           "the message must be valid JSON; the raw text is kept in the quarantine record"),
+        _r(f"{ds}_event_id_present", "event_id IS NOT NULL", QUARANTINE, "completeness", "missing_id",
+           "event_id is the deduplication key and is required"),
+        _r(f"{ds}_timestamp_valid", "event_timestamp IS NOT NULL AND event_timestamp <= current_timestamp() + INTERVAL 5 MINUTES",
+           QUARANTINE, "validity", "bad_timestamp", "event_timestamp must exist and cannot be in the future"),
+    ]
+
+
+RULES["online_orders"] = _stream_common("online_orders") + [
+    _r("ord_order_id_present", "order_id IS NOT NULL", QUARANTINE, "completeness", "missing_id", "order_id is required"),
+    _r("ord_event_type_known", f"event_type IN ({_sql_list(KNOWN_ORDER_EVENTS)})", QUARANTINE, "validity",
+       "unknown_event_type", "event_type must be ORDER_PLACED or ORDER_CANCELLED"),
+    _r("ord_quantity_positive", "quantity > 0", QUARANTINE, "validity", "bad_quantity", "quantity must be a positive integer"),
+    _r("ord_customer_known", "customer_id IS NOT NULL AND _customer_known", QUARANTINE, "referential integrity", "unknown_fk",
+       "customer_id must exist in silver.customers_changes"),
+    _r("ord_store_known", "store_id IS NOT NULL AND _store_known", QUARANTINE, "referential integrity", "unknown_fk",
+       "store_id must exist in silver.stores"),
+    _r("ord_product_known", "product_id IS NOT NULL AND _product_known", QUARANTINE, "referential integrity", "unknown_fk",
+       "product_id must exist in silver.products"),
+    _r("ord_payment_known", f"payment_method IN ({_sql_list(KNOWN_PAYMENT_METHODS)})", QUARANTINE, "validity",
+       "unknown_payment", "payment_method must be CARD, PAYPAL, GIFT_CARD or BANK_TRANSFER"),
+    _r("ord_amount_consistent", "order_amount IS NULL OR unit_price IS NULL OR quantity IS NULL OR "
+       "abs(order_amount - (unit_price * quantity - coalesce(discount_amount, 0))) < 0.01", WARN, "consistency",
+       "amount_mismatch", "order_amount should equal unit_price x quantity minus discount_amount"),
+    _r("ord_cancel_has_order", "event_type <> 'ORDER_CANCELLED' OR _placed_seen", WARN, "referential integrity",
+       "orphan_cancel", "a cancellation should refer to an order that was placed"),
+    _r("ord_not_late", f"event_timestamp IS NULL OR unix_timestamp(_kafka_timestamp) - unix_timestamp(event_timestamp) <= {LATE_SECONDS}",
+       WARN, "consistency", "late", "the event reached Kafka more than 15 minutes after its event time"),
+]
+
+RULES["inventory_events"] = _stream_common("inventory_events") + [
+    _r("inv_event_type_known", f"event_type IN ({_sql_list(KNOWN_INVENTORY_EVENTS)})", QUARANTINE, "validity",
+       "unknown_event_type", "event_type must be RESTOCK, ADJUSTMENT or WRITE_OFF"),
+    _r("inv_store_known", "store_id IS NOT NULL AND _store_known", QUARANTINE, "referential integrity", "unknown_fk",
+       "store_id must exist in silver.stores"),
+    _r("inv_product_known", "product_id IS NOT NULL AND _product_known", QUARANTINE, "referential integrity", "unknown_fk",
+       "product_id must exist in silver.products"),
+    _r("inv_quantity_not_zero", "quantity_change IS NOT NULL AND quantity_change <> 0", QUARANTINE, "validity",
+       "zero_quantity", "a stock movement of zero is meaningless"),
+    _r("inv_sign_matches_type", "event_type = 'ADJUSTMENT' OR (event_type = 'RESTOCK' AND quantity_change > 0) "
+       "OR (event_type = 'WRITE_OFF' AND quantity_change < 0)", QUARANTINE, "consistency", "sign_mismatch",
+       "RESTOCK must add stock and WRITE_OFF must remove stock"),
+    _r("inv_not_late", f"event_timestamp IS NULL OR unix_timestamp(_kafka_timestamp) - unix_timestamp(event_timestamp) <= {LATE_SECONDS}",
+       WARN, "consistency", "late", "the event reached Kafka more than 15 minutes after its event time"),
+]
+
+
+def rules_of(dataset, action=None):
+    rs = RULES[dataset]
+    return [r for r in rs if action is None or r.action == action]
+
+
+def expectation_dict(dataset, action):
+    """{rule_name: sql_expression} for @dlt.expect_all / _or_drop / _or_fail."""
+    return {r.name: r.expr for r in rules_of(dataset, action)}
+
+
+def catalogue_rows():
+    """Rows for the rule catalogue (requirements 41 to 43): dataset, rule, dimension, action, defect, description."""
+    return [(ds, r.name, r.dimension, r.action, r.defect, r.description) for ds, rs in RULES.items() for r in rs]
