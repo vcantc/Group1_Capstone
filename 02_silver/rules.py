@@ -16,7 +16,7 @@ Only plain pyspark.sql functions are used here, so this file also runs in local 
 """
 from dataclasses import dataclass
 
-from pyspark.sql import Column, DataFrame, Window
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 # ---------------------------------------------------------------------------
@@ -388,15 +388,13 @@ def known_flag(df, key, ref_df, ref_key, flag):
     joined = df.join(F.broadcast(keys), F.col(key) == F.col(k), "left")
     return joined.withColumn(flag, F.coalesce(F.col(h), F.lit(False)))
 
-# ---------------------------------------------------------------------------
-# Pipeline glue (needs the dlt module, imported inside the functions so the rest of this file runs in plain unit tests)
-# Pipeline setting used: source_catalog = catalog that holds the bronze schema (default capstone_db_ws).
-# ---------------------------------------------------------------------------
-from pyspark.sql import SparkSession
-
 
 def _spark():
-    return SparkSession.getActiveSession()
+    active = SparkSession.getActiveSession()
+    return active if active is not None else SparkSession.active()
+
+
+spark_session = _spark
 
 
 def source_catalog():
@@ -449,7 +447,6 @@ def base_stage(dataset, raw_cols, extra_raw=()):
 
 
 def publish(dataset, stage, raw_cols, project, table, comment, keep=None):
-    import dlt
     """Registers the four objects every Silver table needs.
 
     {dataset}_stage        view: typed rows + helper columns + _fail_reasons + _dq_flags
@@ -458,6 +455,7 @@ def publish(dataset, stage, raw_cols, project, table, comment, keep=None):
     quarantine.{table}     quarantine table: the failed rows with reasons and the raw record
     keep: optional function(df) -> df applied to GOOD rows only (e.g. keep the latest version per key)
     """
+    import dlt
     stage_name, checked_name = f"{dataset}_stage", f"{dataset}_checked"
 
     @dlt.view(name=stage_name)
