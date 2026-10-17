@@ -15,12 +15,12 @@ except NameError:
     pass
 
 import dlt
-from pyspark.sql import SparkSession, Window
+from pyspark.sql import Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType, StructField, StructType
 
-from rules import (base_stage, catalogue_rows, describe, keep_one_per_key, publish, to_date_any, to_decimal,
-                   to_double, to_int, to_ts)
+from rules import (base_stage, catalogue_rows, describe, keep_one_per_key, publish, spark_session, to_date_any,
+                   to_decimal, to_double, to_int, to_ts)
 
 LINEAGE = ["_source_file", "_ingested_at", "_dq_flags"]
 
@@ -108,4 +108,4 @@ publish("products", products_stage, PROD_RAW,
            comment="Every data quality rule applied in Silver: dataset, rule, dimension, action, defect code, description.")
 def rule_catalogue():
     schema = StructType([StructField(n, StringType()) for n in ("dataset", "rule_name", "dimension", "action", "defect_code", "description")])
-    return SparkSession.getActiveSession().createDataFrame(catalogue_rows(), schema)
+    return spark_session().createDataFrame(catalogue_rows(), schema)
