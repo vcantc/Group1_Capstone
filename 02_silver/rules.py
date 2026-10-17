@@ -305,7 +305,7 @@ def quarantine_frame(staged, dataset, raw_cols):
                     F.col("_fail_reasons").alias("reasons"),
                     F.array_join("_fail_reasons", ",").alias("reason"),
                     raw_record.alias("raw_record"),
-                    (F.col("_source_file") if "_source_file" in staged.columns
+                    (F.col("_source_file") if raw_cols is not None
                      else F.concat_ws("/", F.col("_kafka_topic"), F.col("_kafka_partition").cast("string"),
                                       F.col("_kafka_offset").cast("string"))).alias("source_file"),
                     F.col("_ingested_at").alias("ingested_at")))
@@ -314,9 +314,15 @@ def quarantine_frame(staged, dataset, raw_cols):
 # ---------------------------------------------------------------------------
 # Safe typing helpers: a bad value becomes NULL (and a rule catches it); nothing ever raises.
 # ---------------------------------------------------------------------------
-def raw(df, name):
-    """String column, trimmed, blank -> NULL. Missing column -> NULL (Bronze schemas can grow)."""
-    col = F.col(name).cast("string") if name in df.columns else F.lit(None).cast("string")
+def raw(df, name, optional=False):
+    """String column, trimmed, blank -> NULL.
+
+    optional=True is for columns that may not exist in Bronze yet (qty, channel, _rescued_data). They are read through
+    the row's JSON, which gives NULL when the column is absent, so the code never has to look at the table schema."""
+    if optional:
+        col = F.get_json_object(F.to_json(F.struct("*")), f"$.{name}")
+    else:
+        col = F.col(name).cast("string")
     t = F.trim(col)
     return F.when(t == "", F.lit(None).cast("string")).otherwise(t)
 
@@ -352,13 +358,6 @@ def to_ts(c):
 
 def to_bool01(c):
     return F.expr(f"CASE WHEN lower({c}) IN ('1','true') THEN TRUE WHEN lower({c}) IN ('0','false') THEN FALSE END")
-
-
-def require_columns(df, cols, table):
-    """Contract check at pipeline build time: a missing required Bronze column stops the update with a clear message."""
-    missing = [c for c in cols if c not in df.columns]
-    if missing:
-        raise ValueError(f"Bronze contract broken for {table}: missing required column(s) {missing}")
 
 
 def row_hash(*cols):
@@ -423,20 +422,25 @@ def describe(purpose, grain, source, extra=""):
     return f"Purpose: {purpose} Grain: {grain} Source: {source} Owner: Silver team. Quality: rules in rules.py. {extra}".strip()
 
 
+MONGO_DATASETS = ("customers", "products")   # Mongo Bronze has no _source_file; the source is the system and batch
+
+
 def base_stage(dataset, raw_cols, extra_raw=()):
     """Bronze rows as trimmed strings (_raw_<col>), lineage columns, and exact duplicates removed.
 
-    Missing required Bronze columns stop the update with a clear message (broken contract).
-    Bad VALUES never stop anything: they become NULL later and a rule catches them."""
+    raw_cols must exist in Bronze (a missing one stops the update with the engine's unresolved column error, which is
+    the broken contract signal). extra_raw columns may be absent. Bad VALUES never stop anything: they become NULL later
+    and a rule catches them."""
     b = bronze(dataset)
-    require_columns(b, list(raw_cols) + ["_ingested_at"], f"bronze {dataset}")
-    if "_source_file" in b.columns:
+    if dataset in MONGO_DATASETS:
+        src = F.concat_ws("/", F.col("_source_system"), F.col("_batch_id"))
+        rescued = raw(b, "_rescued_data", optional=True)
+    else:
         src = F.col("_source_file")
-    else:  # MongoDB Bronze has no file; use the system and batch as the "source"
-        parts = [F.col(c) for c in ("_source_system", "_batch_id") if c in b.columns]
-        src = F.concat_ws("/", *parts) if parts else F.lit(dataset)
-    cols = [raw(b, c).alias(f"_raw_{c}") for c in list(raw_cols) + list(extra_raw)]
-    cols += [raw(b, "_rescued_data").alias("_rescued_data"), src.alias("_source_file"), F.col("_ingested_at")]
+        rescued = raw(b, "_rescued_data")
+    cols = [raw(b, c).alias(f"_raw_{c}") for c in raw_cols]
+    cols += [raw(b, c, optional=True).alias(f"_raw_{c}") for c in extra_raw]
+    cols += [rescued.alias("_rescued_data"), src.alias("_source_file"), F.col("_ingested_at")]
     return drop_exact_duplicates(b.select(*cols), raw_cols)
 
 
