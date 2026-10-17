@@ -474,3 +474,63 @@ def publish(dataset, stage, raw_cols, project, table, comment, keep=None):
                table_properties={"quality": "quarantine"})
     def _quarantine():
         return quarantine_frame(dlt.read(stage_name), dataset, raw_cols)
+
+
+# ---------------------------------------------------------------------------
+# Streaming glue (silver_kafka.py)
+# ---------------------------------------------------------------------------
+def bronze_stream(dataset):
+    """Incremental read of a Bronze Kafka table: new rows only, tracked by the pipeline checkpoint."""
+    return _spark().readStream.table(f"{source_catalog()}.bronze.{BRONZE_TABLES[dataset]}")
+
+
+def bronze_snapshot(dataset):
+    """Batch (non streaming) read of a Bronze Kafka table."""
+    return _spark().read.table(f"{source_catalog()}.bronze.{BRONZE_TABLES[dataset]}")
+
+
+def silver_ref(name):
+    """Static read of a Silver table written by the batch pipeline (used for foreign key checks)."""
+    return _spark().read.table(f"{source_catalog()}.silver.{name}")
+
+
+def dedupe_events(df):
+    """One row per event_id. A streaming read uses a watermark so state stays small; a batch read (unit tests) does not.
+
+    The watermark column is the event time capped at the Kafka arrival time, so one event stamped in the future
+    cannot push the watermark ahead and make every normal event look old. Messages without an event_id (malformed or
+    missing id) are never merged with each other: their key is partition and offset."""
+    key = F.coalesce(F.col("event_id"), F.concat(F.lit("NOID-"), F.col("_kafka_partition").cast("string"), F.lit("-"),
+                                                F.col("_kafka_offset").cast("string")))
+    out = (df.withColumn("_dedupe_key", key)
+             .withColumn("_event_time_capped", F.coalesce(F.least(F.col("event_timestamp"), F.col("_kafka_timestamp")),
+                                                          F.col("_kafka_timestamp"))))
+    if out.isStreaming:
+        return (out.withWatermark("_event_time_capped", WATERMARK).dropDuplicatesWithinWatermark(["_dedupe_key"]))
+    return out.dropDuplicates(["_dedupe_key"])
+
+
+def publish_stream(dataset, stage, project, table, comment):
+    """Streaming twin of publish(): stage view -> checked streaming table (expectations) -> clean + quarantine tables."""
+    import dlt
+    stage_name, checked_name = f"{dataset}_stage", f"{dataset}_checked"
+
+    @dlt.view(name=stage_name)
+    def _stage():
+        return add_checks(stage(), dataset)
+
+    @dlt.table(name=checked_name, temporary=True, comment=f"Rule evaluation for {dataset}; not published.")
+    @checks(dataset)
+    def _checked():
+        return dlt.read_stream(stage_name)
+
+    @dlt.table(name=table, comment=comment, table_properties={"quality": "silver"})
+    def _clean():
+        return project(dlt.read_stream(checked_name).filter(F.size("_fail_reasons") == 0))
+
+    @dlt.table(name=f"quarantine.{table}",
+               comment=f"Events rejected from silver.{table}, with the failed rule names and the original message. "
+                       f"Engineers only. Owner: Silver team.",
+               table_properties={"quality": "quarantine"})
+    def _quarantine():
+        return quarantine_frame(dlt.read_stream(stage_name), dataset, None)
