@@ -92,7 +92,7 @@ def products_stage():
 
 def _latest_per_product(d):
     w = Window.partitionBy("product_id").orderBy(F.col("last_modified").desc(), F.col("_ingested_at").desc())
-    return d.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn")
+    return d.withColumn("_prod_rn", F.row_number().over(w)).filter("_prod_rn = 1")
 
 
 publish("products", products_stage, PROD_RAW,

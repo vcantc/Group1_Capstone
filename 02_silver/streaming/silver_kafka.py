@@ -43,7 +43,7 @@ def orders_stage():
 def placed_orders():
     """Static snapshot of the order_ids that have an ORDER_PLACED event in Bronze."""
     return (bronze_snapshot("online_orders").where("event_type = 'ORDER_PLACED' AND order_id IS NOT NULL")
-            .select("order_id").distinct())
+            .select("order_id"))
 
 
 publish_stream("online_orders", orders_stage,

@@ -367,22 +367,26 @@ def row_hash(*cols):
 def drop_exact_duplicates(df, raw_cols, order=("_ingested_at", "_source_file")):
     """Keeps the earliest copy of rows whose raw values are all identical."""
     w = Window.partitionBy(*[f"_raw_{c}" for c in raw_cols]).orderBy(*order)
-    return df.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn")
+    return df.withColumn("_dup_rn", F.row_number().over(w)).filter("_dup_rn = 1")
 
 
 def keep_one_per_key(df, key_cols, latest=True):
     """Keeps the latest (or the first) row per business key, by Bronze ingestion order."""
     order = [F.col("_ingested_at").desc(), F.col("_source_file").desc()] if latest else [F.col("_ingested_at").asc(), F.col("_source_file").asc()]
     w = Window.partitionBy(*key_cols).orderBy(*order)
-    return df.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn")
+    return df.withColumn("_keep_rn", F.row_number().over(w)).filter("_keep_rn = 1")
 
 
 def known_flag(df, key, ref_df, ref_key, flag):
-    """Adds a boolean column: does df[key] exist in ref_df[ref_key]? (NULL keys give FALSE)"""
-    keys = (ref_df.select(F.col(ref_key).alias("_ref_key")).where(F.col("_ref_key").isNotNull()).distinct()
-            .withColumn("_ref_hit", F.lit(True)))
-    joined = df.join(F.broadcast(keys), df[key] == keys["_ref_key"], "left")
-    return joined.withColumn(flag, F.coalesce(F.col("_ref_hit"), F.lit(False))).drop("_ref_key", "_ref_hit")
+    """Adds a boolean column: does df[key] exist in ref_df[ref_key]? (NULL keys give FALSE)
+
+    Helper columns are named after the flag so several flags can be chained, and nothing is dropped by name
+    (the final select of each table chooses its columns)."""
+    k, h = f"_k_{flag}", f"_h_{flag}"
+    # groupBy instead of distinct(): distinct() makes some engines analyse the plan while the pipeline is still being defined
+    keys = ref_df.select(F.col(ref_key).alias(k)).where(F.col(k).isNotNull()).groupBy(k).agg(F.max(F.lit(True)).alias(h))
+    joined = df.join(F.broadcast(keys), F.col(key) == F.col(k), "left")
+    return joined.withColumn(flag, F.coalesce(F.col(h), F.lit(False)))
 
 # ---------------------------------------------------------------------------
 # Pipeline glue (needs the dlt module, imported inside the functions so the rest of this file runs in plain unit tests)

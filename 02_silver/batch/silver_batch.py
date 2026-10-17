@@ -99,7 +99,7 @@ def promotions_stage():
           .withColumn("product_brand", F.col("_raw_product_brand"))
           .withColumn("sales_region", F.col("_raw_sales_region")))   # NULL = all regions
     # brand must exist among the products
-    brands = dlt.read("products").select("product_brand").where("product_brand IS NOT NULL").distinct()
+    brands = dlt.read("products").select("product_brand").where("product_brand IS NOT NULL")
     s = known_flag(s, "product_brand", brands, "product_brand", "_brand_known")
     # overlap with an earlier promotion (lower id) for the same brand and region
     o = s.select(F.col("promotion_id").alias("_o_id"), F.col("product_brand").alias("_o_brand"),
