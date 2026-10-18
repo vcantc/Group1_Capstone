@@ -96,3 +96,54 @@ def dim_promotion(promotions):
                             "promotion_type", "discount_pct", "start_date", "end_date", "product_brand", "sales_region")
     # the UNKNOWN row must never match a sale, so it keeps NULL dates and brand
     return with_unknown(out, "promotion_key", product_brand=None, sales_region=None)
+
+
+# ----------------------------------------------------------------------------- customer (SCD Type 2)
+CUSTOMER_COLS = ["customer_id", "customer_acct_num", "first_name", "last_name", "customer_address", "customer_city",
+                 "customer_state_province", "customer_postal_code", "customer_country", "birthdate", "marital_status",
+                 "yearly_income", "gender", "total_children", "num_children_at_home", "education", "acct_open_date",
+                 "member_card", "occupation", "homeowner", "email", "phone"]
+CUSTOMER_PII = ["first_name", "last_name", "customer_acct_num", "customer_address", "customer_postal_code",
+                "birthdate", "email", "phone"]
+
+
+def dim_customer(versions):
+    """SCD2 rows from customer versions: CUSTOMER_COLS plus valid_from TIMESTAMP (when the version started).
+
+    Effective dates are DATEs, so only the last version of a day is kept (an earlier one would be valid for zero
+    days). The first version is valid from 1900-01-01; effective_to is the next version's start (end exclusive) or
+    9999-12-31. Versions are ordered by valid_from, so a late or out-of-order change lands in the right place."""
+    v = versions.where(F.col("customer_id").isNotNull()).withColumn("_day", F.to_date("valid_from"))
+    last_of_day = Window.partitionBy("customer_id", "_day").orderBy(F.col("valid_from").desc())
+    v = v.withColumn("_rn", F.row_number().over(last_of_day)).filter("_rn = 1")
+    by_time = Window.partitionBy("customer_id").orderBy("_day")
+    v = (v.withColumn("_first", F.row_number().over(by_time) == 1)
+          .withColumn("_next", F.lead("_day").over(by_time)))
+    v = (v.withColumn("effective_from", F.when(F.col("_first"), F.lit(FIRST_VERSION_FROM).cast("date")).otherwise(F.col("_day")))
+          .withColumn("effective_to", F.coalesce(F.col("_next"), F.lit(OPEN_END).cast("date")))
+          .withColumn("is_current", F.col("_next").isNull()))
+    out = v.select(key("customer_id", "effective_from").alias("customer_key"), *CUSTOMER_COLS,
+                   "effective_from", "effective_to", "is_current")
+    return with_unknown(out, "customer_key", customer_id=None, is_current=None)
+
+
+def customer_versions_from_changes(changes):
+    """silver.customers_changes (one row per customer_id and last_modified) as versions for dim_customer."""
+    return changes.select(*CUSTOMER_COLS, F.col("last_modified").alias("valid_from"))
+
+
+def customer_versions_from_auto_cdc(history):
+    """AUTO CDC SCD2 target (__START_AT / __END_AT) as versions for dim_customer."""
+    return history.select(*CUSTOMER_COLS, F.col("__START_AT").alias("valid_from"))
+
+
+def with_customer_key(df, customer_col, date_col, customers_dim):
+    """customer_key of the version valid on date_col (effective_to exclusive); -1 when there is none."""
+    c = customers_dim.where(F.col("customer_id").isNotNull()).select(
+        F.col("customer_id").alias("_c_id"), F.col("customer_key").alias("_c_key"),
+        F.col("effective_from").alias("_c_from"), F.col("effective_to").alias("_c_to"))
+    cond = ((F.col(customer_col) == F.col("_c_id")) & (F.col(date_col) >= F.col("_c_from"))
+            & (F.col(date_col) < F.col("_c_to")))
+    return (df.join(F.broadcast(c), cond, "left")
+              .withColumn("customer_key", F.coalesce(F.col("_c_key"), F.lit(UNKNOWN_KEY)))
+              .drop("_c_id", "_c_key", "_c_from", "_c_to"))
