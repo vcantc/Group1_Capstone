@@ -122,3 +122,75 @@ def test_sales_join_the_customer_version_valid_on_the_sale_date(gold):
     assert f.where("txn_id = 't1'").first().customer_key == c["Seattle"]      # 1997 sale: original city
     assert f.where("event_id = 'e1'").first().customer_key == c["Portland"]   # October 2026 order: latest city
     assert f.where("customer_key = -1").count() == 0
+
+
+# ----------------------------------------------------------------------------- other facts
+def test_fact_returns_values(gold):
+    r = gold["fact_returns"].orderBy("date_key").collect()
+    assert [(x.quantity, x.return_value, x.return_cost) for x in r] == [(1, D("2.00"), D("1.00")), (1, D("5.00"), D("3.00"))]
+
+
+def test_fact_online_orders(gold):
+    o = rows_by(gold["fact_online_orders"], "event_id")
+    assert o["e3"].is_cancelled and not o["e1"].is_cancelled
+    assert o["e1"].event_minute == ts("2026-10-17 10:00:00")
+
+
+# ----------------------------------------------------------------------------- business tables
+def test_monthly_region_margin_and_growth(gold):
+    a = gold["agg_sales_monthly_region"].where("sales_region = 'North West' AND sales_channel = 'STORE'")
+    m = rows_by(a, "year_month")
+    assert (m["1997-01"].net_sales, m["1997-01"].profit, m["1997-01"].margin_pct) == (D("22.20"), D("11.20"), D("0.5045"))
+    assert m["1997-01"].growth_pct is None
+    assert (m["1997-02"].net_sales, m["1997-02"].growth_pct) == (D("10.00"), D("-0.5495"))
+
+
+def test_aggregates_tie_out_to_the_fact(gold):
+    assert total(gold["agg_sales_monthly_region"], "net_sales") == total(gold["fact_sales"], "net_sales")
+    assert total(gold["agg_returns_monthly"], "return_qty") == total(gold["fact_returns"], "quantity")
+    assert total(gold["agg_returns_monthly"], "sold_qty") == total(gold["fact_sales"], "quantity")
+    assert total(gold["agg_customer_summary"], "lifetime_net_sales") == D("65.20")
+
+
+def test_returns_monthly_rate(gold):
+    r = gold["agg_returns_monthly"].where(
+        "year_month = '1997-01' AND sales_region = 'North West' AND product_category = 'Snacks'").first()
+    assert (r.return_qty, r.sold_qty, r.return_rate_pct, r.return_value, r.return_value_pct) == \
+           (1, 5, D("0.2000"), D("2.00"), D("0.1163"))
+
+
+def test_customer_summary(gold):
+    c = rows_by(gold["agg_customer_summary"], "customer_id")
+    assert (c[1].lifetime_net_sales, c[1].purchase_days, c[1].avg_basket_value, c[1].is_repeat_customer) == \
+           (D("29.40"), 2, D("14.70"), True)
+    assert (c[1].first_purchase_date, c[1].last_purchase_date) == (d("1997-01-05"), d("2026-10-17"))
+    assert (c[2].lifetime_net_sales, c[2].purchase_days, c[2].avg_basket_value) == (D("14.00"), 3, D("4.67"))
+    assert (c[3].lifetime_net_sales, c[3].purchase_days, c[3].avg_basket_value) == (D("21.80"), 2, D("10.90"))
+
+
+def test_loyalty_mix(gold):
+    m = rows_by(gold["agg_loyalty_mix"], "member_card")
+    assert (m["Bronze"].customers, m["Bronze"].net_sales, m["Bronze"].avg_basket_value) == (2, D("35.80"), D("7.16"))
+    assert (m["Golden"].customers, m["Golden"].net_sales, m["Golden"].avg_basket_value) == (1, D("29.40"), D("14.70"))
+
+
+def test_orders_per_minute(gold):
+    m = rows_by(gold["agg_orders_per_minute"], "event_minute")
+    first, later = m[ts("2026-10-17 10:00:00")], m[ts("2026-10-17 10:05:00")]
+    assert (first.orders_placed, first.order_lines, first.orders_cancelled, first.revenue, first.active_customers) == \
+           (2, 2, 0, D("24.00"), 2)
+    assert (later.orders_placed, later.orders_cancelled, later.revenue, later.active_customers) == (0, 1, D("-5.00"), 1)
+    assert first.latest_event_ts == ts("2026-10-17 10:00:40")
+
+
+def test_payment_mix(gold):
+    p = {(r.event_minute, r.payment_method): (r.orders, r.revenue) for r in gold["agg_payment_mix_minute"].collect()}
+    minute = ts("2026-10-17 10:00:00")
+    assert p[(minute, "CARD")] == (1, D("19.00"))
+    assert p[(minute, "PAYPAL")] == (1, D("5.00"))
+    assert p[(minute + dt.timedelta(minutes=5), "PAYPAL")] == (0, D("-5.00"))
+
+
+def test_metric_definitions_cover_the_plan(spark):
+    names = {r.metric_name for r in T.metric_definitions(spark).collect()}
+    assert {"Gross Sales", "Net Sales", "Profit", "Margin %", "Return Rate %", "Orders per Minute"} <= names
