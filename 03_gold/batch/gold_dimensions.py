@@ -61,3 +61,40 @@ def dim_product():
                             "sales_region NULL means all regions."))
 def dim_promotion():
     return T.dim_promotion(silver("promotions"))
+
+
+# ----------------------------------------------------------------------------- customer (SCD Type 2)
+# versions: the SCD2 rows come from silver.customers_changes, which already holds every version (one row per
+#           customer_id and last_modified). Ordering by last_modified puts a late or out-of-order change in the right
+#           place, and a repeated event cannot add a version because Silver keeps one row per version.
+# auto_cdc: the declarative AUTO CDC flow (keys customer_id, sequence_by last_modified, SCD Type 2). It needs a
+#           streaming source, so it only works once silver.customers_changes is published as a streaming table
+#           (today it is a materialized view, which cannot be read as a stream).
+CDC_MODE = spark().conf.get("customer_cdc_mode", "versions")
+
+if CDC_MODE == "auto_cdc":
+    @dlt.view(name="customer_changes_feed")
+    def customer_changes_feed():
+        return spark().readStream.option("skipChangeCommits", "true").table(silver_name("customers_changes"))
+
+    dlt.create_streaming_table(name="customer_history", table_properties=GOLD_PROPS,
+                               comment="AUTO CDC SCD Type 2 history of customers (__START_AT, __END_AT). Engineers only.")
+    auto_cdc = getattr(dlt, "create_auto_cdc_flow", None) or dlt.apply_changes
+    auto_cdc(target="customer_history", source="customer_changes_feed", keys=["customer_id"],
+             sequence_by=F.col("last_modified"), stored_as_scd_type=2, except_column_list=["ingestion_ts", "dq_flags"])
+
+
+def customer_versions():
+    if CDC_MODE == "auto_cdc":
+        return T.customer_versions_from_auto_cdc(dlt.read("customer_history"))
+    return T.customer_versions_from_changes(silver("customers_changes"))
+
+
+@dlt.table(name="dim_customer", table_properties=GOLD_PROPS,
+           comment=describe("Customer history (SCD Type 2): one row per version with its validity dates.",
+                            "one row per customer_id and version", "silver.customers_changes",
+                            "customer_key = xxhash64(customer_id, effective_from), business key customer_id",
+                            "Facts join on customer_id and sale date >= effective_from and < effective_to. The first "
+                            "version is valid from 1900-01-01. Contains PII."))
+def dim_customer():
+    return T.dim_customer(customer_versions())
