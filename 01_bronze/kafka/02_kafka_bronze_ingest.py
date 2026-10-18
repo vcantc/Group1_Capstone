@@ -77,3 +77,8 @@ def ingest_topic(topic):
 
 for topic in TOPICS:
     ingest_topic(topic)
+
+# COMMAND ----------
+
+document_table("online_orders", "Online order events from Kafka, payload parsed and raw message kept.", "one row per Kafka message", "KAFKA")
+document_table("store_inventory_events", "Store inventory events from Kafka, payload parsed and raw message kept.", "one row per Kafka message", "KAFKA")
