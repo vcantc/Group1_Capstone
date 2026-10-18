@@ -147,3 +147,83 @@ def with_customer_key(df, customer_col, date_col, customers_dim):
     return (df.join(F.broadcast(c), cond, "left")
               .withColumn("customer_key", F.coalesce(F.col("_c_key"), F.lit(UNKNOWN_KEY)))
               .drop("_c_id", "_c_key", "_c_from", "_c_to"))
+
+
+# ----------------------------------------------------------------------------- facts
+FACT_SALES_COLS = ["sales_key", "sales_channel", "sale_type", "date_key", "sale_ts", "customer_key", "product_key",
+                   "store_key", "region_key", "promotion_key", "checkout_type", "txn_id", "order_id", "event_id",
+                   "quantity", "unit_price", "unit_cost", "gross_sales", "discount_amount", "net_sales", "cost_amount",
+                   "profit"]
+
+
+def _finish_sales(df):
+    """Adds net_sales and profit (from the rounded parts, so the row identities hold exactly) and orders the columns."""
+    return (df.withColumn("net_sales", money(F.col("gross_sales") - F.col("discount_amount")))
+              .withColumn("profit", money(F.col("net_sales") - F.col("cost_amount")))
+              .select(*FACT_SALES_COLS))
+
+
+def best_promotion(lines, promotions_dim):
+    """Per _line_id the applicable promotion with the highest discount_pct (lowest promotion_id on a tie).
+
+    A promotion applies when _date is within its dates, _brand is its brand and its region is NULL (all regions) or
+    _region. lines needs _line_id, _date, _brand and _region."""
+    p = promotions_dim.where(F.col("promotion_id").isNotNull()).select(
+        F.col("promotion_key").alias("_p_key"), F.col("promotion_id").alias("_p_id"),
+        F.col("discount_pct").alias("_p_pct"), F.col("start_date").alias("_p_start"), F.col("end_date").alias("_p_end"),
+        F.col("product_brand").alias("_p_brand"), F.col("sales_region").alias("_p_region"))
+    applies = ((F.col("_brand") == F.col("_p_brand")) & F.col("_date").between(F.col("_p_start"), F.col("_p_end"))
+               & (F.col("_p_region").isNull() | (F.col("_p_region") == F.col("_region"))))
+    best = Window.partitionBy("_line_id").orderBy(F.col("_p_pct").desc(), F.col("_p_id"))
+    return (lines.select("_line_id", "_date", "_brand", "_region").join(F.broadcast(p), applies)
+                 .withColumn("_rn", F.row_number().over(best)).filter("_rn = 1")
+                 .select("_line_id", F.col("_p_key").alias("promotion_key"), F.col("_p_pct").alias("discount_pct")))
+
+
+def store_sales(transactions, products_dim, stores_dim, regions_dim, customers_dim, promotions_dim):
+    """silver.transactions as fact_sales rows. Price and cost are the current product values (no price history)."""
+    t = lookup(transactions, products_dim, "product_id", "product_id",
+               {"product_key": "product_key", "retail_price": "unit_price", "unit_cost": "unit_cost", "product_brand": "_brand"})
+    t = lookup(t, stores_dim, "store_id", "store_id", {"store_key": "store_key", "region_key": "region_key"})
+    t = lookup(t, regions_dim, "region_key", "region_key", {"sales_region": "_region"})
+    t = with_customer_key(t, "customer_id", "transaction_date", customers_dim)
+    t = t.withColumn("_line_id", F.col("txn_id")).withColumn("_date", F.col("transaction_date"))
+    t = t.join(best_promotion(t, promotions_dim), "_line_id", "left")
+    t = (t.withColumn("gross_sales", money(F.col("quantity") * F.col("unit_price")))
+          .withColumn("discount_amount", money(F.coalesce(F.col("gross_sales") * F.col("discount_pct") / 100, F.lit(0))))
+          .withColumn("cost_amount", money(F.col("quantity") * F.col("unit_cost")))
+          .withColumn("sales_key", key(F.lit("STORE"), F.col("txn_id")))
+          .withColumn("sales_channel", F.lit("STORE")).withColumn("sale_type", F.lit("SALE"))
+          .withColumn("date_key", date_key("transaction_date"))
+          .withColumn("sale_ts", F.col("transaction_date").cast("timestamp"))
+          .withColumn("order_id", F.lit(None).cast("string")).withColumn("event_id", F.lit(None).cast("string")))
+    return _finish_sales(t)
+
+
+def _online_lines(orders, products_dim, stores_dim, customers_dim):
+    """Online order events with product, store, region and customer keys (shared by fact_sales and fact_online_orders)."""
+    o = lookup(orders, products_dim, "product_id", "product_id", {"product_key": "product_key", "unit_cost": "unit_cost"})
+    o = lookup(o, stores_dim, "store_id", "store_id", {"store_key": "store_key", "region_key": "region_key"})
+    return with_customer_key(o, "customer_id", "event_date", customers_dim)
+
+
+def online_sales(orders, products_dim, stores_dim, customers_dim):
+    """silver.online_orders as fact_sales rows; an ORDER_CANCELLED line is the same line with a negative quantity."""
+    o = _online_lines(orders, products_dim, stores_dim, customers_dim)
+    sign = F.when(F.col("event_type") == "ORDER_CANCELLED", F.lit(-1)).otherwise(F.lit(1))
+    o = (o.withColumn("quantity", (F.col("quantity") * sign).cast("int"))
+          .withColumn("gross_sales", money(F.col("quantity") * F.col("unit_price")))
+          .withColumn("discount_amount", money(F.coalesce(F.col("discount_amount"), F.lit(0)) * sign))
+          .withColumn("cost_amount", money(F.col("quantity") * F.col("unit_cost")))
+          .withColumn("sales_key", key(F.lit("ONLINE"), F.col("event_id")))
+          .withColumn("sales_channel", F.lit("ONLINE")).withColumn("sale_type", F.col("event_type"))
+          .withColumn("date_key", date_key("event_date")).withColumn("sale_ts", F.col("event_timestamp"))
+          .withColumn("promotion_key", F.lit(None).cast("bigint"))
+          .withColumn("checkout_type", F.lit(None).cast("string")).withColumn("txn_id", F.lit(None).cast("string")))
+    return _finish_sales(o)
+
+
+def fact_sales(transactions, orders, products_dim, stores_dim, regions_dim, customers_dim, promotions_dim):
+    """One row per product line sold, from either a store receipt or an online order event."""
+    return (store_sales(transactions, products_dim, stores_dim, regions_dim, customers_dim, promotions_dim)
+            .unionByName(online_sales(orders, products_dim, stores_dim, customers_dim)))
