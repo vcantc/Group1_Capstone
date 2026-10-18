@@ -359,3 +359,25 @@ def agg_loyalty_mix(stats):
         F.sum("baskets").alias("_baskets"))
     return a.select("member_card", "customers", "net_sales",
                     money(F.when(F.col("_baskets") > 0, F.col("net_sales") / F.col("_baskets"))).alias("avg_basket_value"))
+
+
+def _minute_revenue():
+    placed, cancelled = F.col("event_type") == "ORDER_PLACED", F.col("event_type") == "ORDER_CANCELLED"
+    return money(F.sum(F.when(placed, F.col("order_amount")).when(cancelled, -F.col("order_amount"))))
+
+
+def agg_orders_per_minute(orders_fact):
+    placed, cancelled = F.col("event_type") == "ORDER_PLACED", F.col("event_type") == "ORDER_CANCELLED"
+    return orders_fact.groupBy("event_minute").agg(
+        F.countDistinct(F.when(placed, F.col("order_id"))).alias("orders_placed"),
+        F.count(F.when(placed, F.lit(1))).alias("order_lines"),
+        F.countDistinct(F.when(cancelled, F.col("order_id"))).alias("orders_cancelled"),
+        _minute_revenue().alias("revenue"),
+        F.countDistinct(F.when(F.col("customer_key") != UNKNOWN_KEY, F.col("customer_key"))).alias("active_customers"),
+        F.max("event_ts").alias("latest_event_ts"))
+
+
+def agg_payment_mix_minute(orders_fact):
+    placed = F.col("event_type") == "ORDER_PLACED"
+    return orders_fact.groupBy("event_minute", "payment_method").agg(
+        F.countDistinct(F.when(placed, F.col("order_id"))).alias("orders"), _minute_revenue().alias("revenue"))
