@@ -196,3 +196,73 @@ expect_equal("D3", "aggregates", "orders_placed over all minutes = distinct plac
 expect_equal("D4", "aggregates", "lifetime_net_sales = customer-attributed net_sales",
              "SELECT sum(net_sales) FROM gold.fact_sales WHERE customer_key <> -1",
              "SELECT sum(lifetime_net_sales) FROM gold.agg_customer_summary", tolerance=0.01)
+
+# COMMAND ----------
+
+# MAGIC %md ## E. Dashboard parity
+# MAGIC `gold.dashboard_kpi_registry` lists each KPI, the dashboard dataset file it comes from and an independent
+# MAGIC golden query on Silver. The test runs the exact `.sql` file the dashboard uses.
+
+# COMMAND ----------
+
+DASHBOARD_DIR = os.path.join(os.getcwd(), "dashboards")
+
+GOLDEN_NET_SALES = """
+WITH s AS (SELECT t.txn_id, t.transaction_date, t.quantity * p.product_retail_price AS gross, p.product_brand, r.sales_region
+           FROM silver.transactions t JOIN silver.products p USING (product_id) JOIN silver.stores st USING (store_id)
+           LEFT JOIN silver.regions r USING (region_id)),
+     d AS (SELECT s.txn_id, max(pr.discount_pct) AS pct FROM s JOIN silver.promotions pr
+             ON pr.product_brand = s.product_brand AND s.transaction_date BETWEEN pr.start_date AND pr.end_date
+            AND (pr.sales_region IS NULL OR pr.sales_region = s.sales_region)
+           GROUP BY s.txn_id)
+SELECT (SELECT sum(gross - round(gross * coalesce(pct, 0) / 100, 2)) FROM s LEFT JOIN d USING (txn_id))
+     + (SELECT coalesce(sum(CASE WHEN event_type = 'ORDER_CANCELLED' THEN -1 ELSE 1 END
+                            * (quantity * unit_price - coalesce(discount_amount, 0))), 0) FROM silver.online_orders)
+"""
+GOLDEN_GROSS_SALES = """
+SELECT (SELECT sum(t.quantity * p.product_retail_price) FROM silver.transactions t JOIN silver.products p USING (product_id))
+     + (SELECT coalesce(sum(CASE WHEN event_type = 'ORDER_CANCELLED' THEN -1 ELSE 1 END * quantity * unit_price), 0)
+        FROM silver.online_orders)
+"""
+# (dashboard, kpi, dataset file, column in the dataset, golden SQL on Silver, tolerance in percent, severity)
+REGISTRY = [
+    ("Sales & Profit", "Net Sales", "sales_profit_by_region.sql", "Net Sales", GOLDEN_NET_SALES, 0.01, "critical"),
+    ("Sales & Profit", "Gross Sales", "sales_profit_by_region.sql", "Gross Sales", GOLDEN_GROSS_SALES, 0.01, "critical"),
+    ("Sales & Profit", "Net Sales by Category", "sales_profit_by_category.sql", "Net Sales", GOLDEN_NET_SALES, 0.01, "critical"),
+    ("Regional Manager", "Net Sales", "regional_manager_sales.sql", "Net Sales", GOLDEN_NET_SALES, 0.01, "critical"),
+    ("Returns Analysis", "Returned Units", "returns_monthly.sql", "Returned Units", "SELECT sum(quantity) FROM silver.returns", 0.01, "critical"),
+    ("Customer Analytics", "Customers", "customer_loyalty_mix.sql", "Customers",
+     "SELECT count(DISTINCT customer_id) FROM silver.customers_changes", 0.01, "critical"),
+    # the stream may be a few events behind Silver while the producer runs
+    ("Real-Time Orders", "Orders", "realtime_orders_per_minute.sql", "Orders",
+     "SELECT count(DISTINCT order_id) FROM silver.online_orders WHERE event_type = 'ORDER_PLACED'", 0.01, "warn"),
+]
+(spark.createDataFrame([(d, k, f, c, g.strip(), float(t)) for d, k, f, c, g, t, _ in REGISTRY],
+                       "dashboard string, kpi string, dashboard_sql_file string, kpi_column string, golden_sql string, tolerance_pct double")
+      .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable("gold.dashboard_kpi_registry"))
+
+
+def dashboard_sql(file):
+    with open(os.path.join(DASHBOARD_DIR, file), encoding="utf8") as f:
+        return f.read().strip().rstrip(";")
+
+
+dashboard_values = {}
+for dashboard, kpi, file, col, golden, tol, severity in REGISTRY:
+    actual = scalar(f"SELECT sum(`{col}`) FROM ({dashboard_sql(file)})")
+    expected = scalar(golden)
+    dashboard_values[(file, col)] = actual
+    diff_pct = None if actual is None or not expected else abs(float(actual) - float(expected)) / abs(float(expected)) * 100
+    record("E1", "dashboards", f"{dashboard} / {kpi} matches Silver", severity, expected, actual,
+           diff_pct is not None and diff_pct <= tol, diff_pct)
+
+files = sorted(f for f in os.listdir(DASHBOARD_DIR) if f.endswith(".sql"))
+for file in files:
+    refs = re.findall(r"\b(?:silver|bronze|quarantine)\.\w+", re.sub(r"--.*", "", dashboard_sql(file)), re.IGNORECASE)
+    record("E2", "dashboards", f"{file} reads only gold and logging", "critical", 0, len(refs), not refs, len(refs))
+
+net = {f: dashboard_values[(f, "Net Sales")] for f in ("sales_profit_by_region.sql", "sales_profit_by_category.sql",
+                                                       "regional_manager_sales.sql")}
+spread = max(float(v or 0) for v in net.values()) - min(float(v or 0) for v in net.values())
+record("E3", "dashboards", "Net Sales is the same on every dashboard (all-regions view)", "critical", 0, spread,
+       spread <= 0.01, spread)
