@@ -72,3 +72,50 @@ def finish(topic, key, event, defect):
         value = value[: rng.randint(10, len(value) - 5)]
     msg = {"topic": topic, "key": key, "value": value, "defect": defect or "clean"}
     return [msg, {**msg, "defect": "duplicate"}] if rng.random() < 0.02 else [msg]
+
+
+def order_messages(now):
+    defect = pick_defect(ORDER_DEFECTS)
+    if defect is None and recent_orders and rng.random() < 0.05:   # normal cancellation of an earlier order
+        ev = {**rng.choice(recent_orders), "event_id": new_uuid(), "event_type": "ORDER_CANCELLED", "event_timestamp": iso(now)}
+    else:
+        pid, qty = rng.choice(PRODUCT_IDS), rng.randint(1, 5)
+        price = PRODUCT_PRICE[pid]
+        discount = round(price * qty * rng.choice([0, 0, 0, 0.05, 0.10]), 2)
+        ev = {"event_id": new_uuid(), "event_type": "ORDER_PLACED", "order_id": f"ORD-{rng.getrandbits(40):010x}",
+              "event_timestamp": iso(now), "customer_id": rng.choice(CUSTOMER_IDS), "store_id": rng.choice(STORE_IDS),
+              "product_id": pid, "quantity": qty, "unit_price": price, "discount_amount": discount,
+              "order_amount": round(price * qty - discount, 2), "payment_method": rng.choices(PAYMENT_METHODS, PAYMENT_WEIGHTS)[0]}
+    if defect == "missing_id":           ev[rng.choice(["event_id", "order_id"])] = None
+    elif defect == "bad_quantity":       ev["quantity"] = rng.choice([0, -1, -2])
+    elif defect == "unknown_fk":         ev[rng.choice(["customer_id", "product_id", "store_id"])] = UNKNOWN_ID
+    elif defect == "amount_mismatch":    ev["order_amount"] = round(ev["order_amount"] + rng.choice([5, 10, -3]), 2)
+    elif defect == "unknown_payment":    ev["payment_method"] = "CRYPTO"
+    elif defect == "unknown_event_type": ev["event_type"] = "ORDER_SHIPPED"
+    elif defect == "bad_timestamp":      ev["event_timestamp"] = rng.choice([None, iso(now + timedelta(days=2))])
+    elif defect == "orphan_cancel":      ev.update(event_type="ORDER_CANCELLED", order_id=f"ORD-NEVER-{rng.getrandbits(32):08x}")
+    elif defect == "late":               ev["event_timestamp"] = iso(now - timedelta(minutes=rng.randint(20, 60)))
+    elif defect == "out_of_order":       ev["event_timestamp"] = iso(now - timedelta(minutes=rng.randint(1, 5)))
+    if defect is None and ev["event_type"] == "ORDER_PLACED":
+        recent_orders.append(ev)
+    return finish(TOPIC_ORDERS, ev.get("order_id") or "", ev, defect)
+
+
+def inventory_messages(now):
+    defect = pick_defect(INVENTORY_DEFECTS)
+    kind = rng.choices(INVENTORY_TYPES, INVENTORY_WEIGHTS)[0]
+    if kind == "RESTOCK":
+        qty, reason = rng.randint(10, 100), "SUPPLIER_DELIVERY"
+    elif kind == "WRITE_OFF":
+        qty, reason = -rng.randint(1, 10), rng.choice(["DAMAGED", "EXPIRED"])
+    else:
+        qty, reason = rng.choice([-5, -4, -3, -2, -1, 1, 2, 3, 4, 5]), "STOCK_COUNT"
+    ev = {"event_id": new_uuid(), "event_type": kind, "event_timestamp": iso(now), "store_id": rng.choice(STORE_IDS),
+          "product_id": rng.choice(PRODUCT_IDS), "quantity_change": qty, "reason_code": reason}
+    if defect == "missing_id":      ev[rng.choice(["event_id", "event_timestamp"])] = None
+    elif defect == "unknown_fk":    ev[rng.choice(["store_id", "product_id"])] = UNKNOWN_ID
+    elif defect == "zero_quantity": ev["quantity_change"] = 0
+    elif defect == "sign_mismatch": ev.update(event_type="RESTOCK", quantity_change=-rng.randint(1, 10))
+    elif defect == "late":          ev["event_timestamp"] = iso(now - timedelta(minutes=rng.randint(20, 60)))
+    return finish(TOPIC_INVENTORY, str(ev["store_id"]), ev, defect)
+
