@@ -74,3 +74,23 @@ def agg_returns_monthly():
            comment=describe("Returns by reason and category.", "year_month, return_reason, product_category", "gold.fact_returns"))
 def agg_returns_by_reason():
     return T.agg_returns_by_reason(dlt.read("fact_returns"), dlt.read("dim_date"), dlt.read("dim_product"), dlt.read("dim_region"))
+
+
+# ----------------------------------------------------------------------------- customers
+@dlt.view(name="customer_stats", comment="Lifetime sales and baskets per current customer; not published.")
+def customer_stats():
+    return T.customer_stats(dlt.read("fact_sales"), dlt.read("dim_customer"))
+
+
+@dlt.table(name="agg_customer_summary", table_properties=GOLD_PROPS,
+           comment=describe("Purchase behaviour per customer.", "one row per customer_id (current version)",
+                            "gold.fact_sales, gold.dim_customer",
+                            extra="Baskets: (customer, day) for store sales, order_id online. Unknown customers are not attributed."))
+def agg_customer_summary():
+    return T.agg_customer_summary(dlt.read("customer_stats"))
+
+
+@dlt.table(name="agg_loyalty_mix", table_properties=GOLD_PROPS,
+           comment=describe("Customers and sales by loyalty card.", "member_card", "gold.fact_sales, gold.dim_customer"))
+def agg_loyalty_mix():
+    return T.agg_loyalty_mix(dlt.read("customer_stats"))
