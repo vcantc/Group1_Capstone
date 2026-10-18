@@ -95,3 +95,27 @@ publish("online_orders", orders_stage, stream=True,
         comment=describe("Validated online order events (placed and cancelled).", "one row per event_id",
                          "bronze Kafka topic online_orders",
                          "event_timestamp is event time, ingestion_ts is when Bronze loaded the message."))
+
+# ----------------------------------------------------------------------------- inventory events
+INVENTORY = ["event_id", "event_type", "event_timestamp", "event_date", "store_id", "product_id", "quantity_change", "reason_code"]
+
+
+def inventory_stage():
+    s = events("store_inventory_events")
+    s = known_flag(s, "store_id", dlt.read("stores"), "store_id", "_store_known")
+    return known_flag(s, "product_id", dlt.read("products"), "product_id", "_product_known")
+
+
+publish("inventory_events", inventory_stage, stream=True,
+        quarantine={**{f"inv_{k}": v for k, v in COMMON.items()},
+                    "inv_event_type_known": f"event_type IN ({sql_list(INVENTORY_EVENTS)})",
+                    "inv_store_known": "store_id IS NOT NULL AND _store_known",
+                    "inv_product_known": "product_id IS NOT NULL AND _product_known",
+                    "inv_quantity_not_zero": "quantity_change IS NOT NULL AND quantity_change <> 0",
+                    "inv_sign_matches_type": "event_type = 'ADJUSTMENT' OR (event_type = 'RESTOCK' AND quantity_change > 0) "
+                                             "OR (event_type = 'WRITE_OFF' AND quantity_change < 0)"},
+        warn={"inv_not_late": LATE},
+        select=lambda d: d.select(*INVENTORY, *meta()),
+        comment=describe("Validated store inventory movements (restock, adjustment, write-off).", "one row per event_id",
+                         "bronze Kafka topic store_inventory_events",
+                         "quantity_change is signed: positive adds stock, negative removes stock."))
