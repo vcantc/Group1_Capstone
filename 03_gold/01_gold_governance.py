@@ -199,3 +199,31 @@ run(f"ALTER TABLE {G}.dim_date SET TAGS ('classification' = 'PUBLIC')", "tag dim
 run(f"ALTER TABLE {G}.region_access SET TAGS ('classification' = 'INTERNAL')", "tag region_access")
 for schema in ("quarantine", "logging"):
     run(f"ALTER SCHEMA {CATALOG}.{schema} SET TAGS ('classification' = 'INTERNAL')", f"tag schema {schema}")
+
+# COMMAND ----------
+
+# MAGIC %md ## Grants
+# MAGIC Analysts, regional managers and executives read the secure views only; nothing in bronze, silver or quarantine.
+# MAGIC Data engineers get full access to every layer.
+
+# COMMAND ----------
+
+readers = [GROUPS[g] for g in ("analysts", "managers", "executives")]
+for group in readers + [GROUPS["engineers"]]:
+    run(f"GRANT USE CATALOG ON CATALOG {CATALOG} TO `{group}`", f"grant catalog to {group}")
+    run(f"GRANT USE SCHEMA ON SCHEMA {G} TO `{group}`", f"grant gold schema to {group}")
+for group in readers:
+    for name, *_ in VIEWS:
+        run(f"GRANT SELECT ON VIEW {G}.{name} TO `{group}`", f"grant {name} to {group}")
+    run(f"GRANT SELECT ON TABLE {G}.metric_definitions TO `{group}`", f"grant metric_definitions to {group}")
+for schema in ("bronze", "silver", "quarantine", "gold", "logging"):
+    run(f"GRANT ALL PRIVILEGES ON SCHEMA {CATALOG}.{schema} TO `{GROUPS['engineers']}`", f"grant {schema} to engineers")
+
+# COMMAND ----------
+
+if problems:
+    print("Not applied (record each as a blocker in the works / blocked note):")
+    for p in problems:
+        print(" -", p)
+else:
+    print("All policies, tags and grants applied.")
