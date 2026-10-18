@@ -119,3 +119,41 @@ def inventory_messages(now):
     elif defect == "late":          ev["event_timestamp"] = iso(now - timedelta(minutes=rng.randint(20, 60)))
     return finish(TOPIC_INVENTORY, str(ev["store_id"]), ev, defect)
 
+
+# COMMAND ----------
+
+producer = Producer({
+    "bootstrap.servers": secret("confluent-bootstrap"), "security.protocol": "SASL_SSL", "sasl.mechanisms": "PLAIN",
+    "sasl.username": secret("confluent-api-key"), "sasl.password": secret("confluent-api-secret"),
+    "client.id": "maven-market-fake-api", "acks": "all", "enable.idempotence": True, "linger.ms": 50})
+missing = {TOPIC_ORDERS, TOPIC_INVENTORY} - set(producer.list_topics(timeout=15).topics)
+assert not missing, f"Topics not found on the Confluent cluster: {missing}"
+
+
+def event_id_of(value):
+    try:
+        return json.loads(value).get("event_id")
+    except Exception:
+        return None   # malformed JSON
+
+
+run_id, sent, errors = new_run_id(), [], []
+end = time.time() + DURATION_SEC
+try:
+    while time.time() < end:
+        now = datetime.now(timezone.utc)
+        batch = [m for _ in range(ORDERS_PER_SEC) for m in order_messages(now)]
+        if rng.random() < 0.5:
+            batch += inventory_messages(now)
+        for m in batch:
+            producer.produce(m["topic"], key=m["key"], value=m["value"], on_delivery=lambda err, msg: err and errors.append(str(err)))
+            sent.append((run_id, m["topic"], m["key"], event_id_of(m["value"]), m["defect"], m["value"], now))
+        producer.poll(0)
+        time.sleep(1)
+finally:   # cancelling the run still saves the answer key for everything already sent
+    undelivered = producer.flush(30)
+    if sent:
+        (spark.createDataFrame(sent, "run_id string, topic string, msg_key string, event_id string, defect string, "
+                                     "value string, sent_at timestamp")
+              .write.mode("append").saveAsTable(ANSWER_KEY_TABLE))
+    print(f"Run {run_id}: sent {len(sent)} | delivery errors {len(errors)} | undelivered {undelivered}")
