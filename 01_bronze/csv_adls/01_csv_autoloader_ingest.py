@@ -52,3 +52,8 @@ def ingest_csv(dataset):
 
 for dataset in DATASETS:
     ingest_csv(dataset)
+
+# COMMAND ----------
+
+for dataset in DATASETS:
+    document_table(dataset, f"CSV file rows of {dataset} loaded by Auto Loader.", "one row per CSV line", "CSV_ADLS")
