@@ -266,3 +266,40 @@ net = {f: dashboard_values[(f, "Net Sales")] for f in ("sales_profit_by_region.s
 spread = max(float(v or 0) for v in net.values()) - min(float(v or 0) for v in net.values())
 record("E3", "dashboards", "Net Sales is the same on every dashboard (all-regions view)", "critical", 0, spread,
        spread <= 0.01, spread)
+
+# COMMAND ----------
+
+# MAGIC %md ## G. Defect leakage and I. Freshness
+
+# COMMAND ----------
+
+expect_zero("G1", "leakage", "no sold line with quantity <= 0",
+            "SELECT count_if(sale_type <> 'ORDER_CANCELLED' AND quantity <= 0) FROM gold.fact_sales")
+expect_zero("G1", "leakage", "no duplicated txn_id",
+            "SELECT count(txn_id) - count(DISTINCT txn_id) FROM gold.fact_sales")
+expect_zero("G1", "leakage", "no duplicated event_id",
+            "SELECT count(event_id) - count(DISTINCT event_id) FROM gold.fact_sales")
+expect_zero("G1", "leakage", "no return with quantity <= 0", "SELECT count_if(quantity <= 0) FROM gold.fact_returns")
+
+freshness = "critical" if EXPECT_LIVE else "warn"
+for test_id, table, col in (("I1", "fact_online_orders", "event_ts"), ("I2", "agg_orders_per_minute", "latest_event_ts")):
+    lag = scalar(f"SELECT timestampdiff(SECOND, max({col}), current_timestamp()) FROM gold.{table}")
+    record(test_id, "freshness", f"{table}.{col} within 5 minutes", freshness, "<= 300 s", lag, lag is not None and lag <= 300, lag)
+
+# COMMAND ----------
+
+# MAGIC %md ## Results
+
+# COMMAND ----------
+
+out = spark.createDataFrame(results, "test_id string, category string, test_name string, severity string, status string, "
+                                     "expected string, actual string, difference double, run_ts timestamp, run_id string")
+out.write.mode("append").saveAsTable("logging.gold_test_results")
+display(out.orderBy("status", "test_id"))
+
+failed = out.where("status = 'FAIL'")
+critical = failed.where("severity = 'critical'").count()
+dbutils.jobs.taskValues.set("critical_failures", critical)
+print(f"Run {RUN_ID}: {out.count()} tests, {failed.count()} failed, {critical} critical")
+if critical:
+    raise Exception(f"{critical} critical Gold tests failed; see logging.gold_test_results run_id {RUN_ID}")
