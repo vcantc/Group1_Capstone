@@ -381,3 +381,27 @@ def agg_payment_mix_minute(orders_fact):
     placed = F.col("event_type") == "ORDER_PLACED"
     return orders_fact.groupBy("event_minute", "payment_method").agg(
         F.countDistinct(F.when(placed, F.col("order_id"))).alias("orders"), _minute_revenue().alias("revenue"))
+
+
+# ----------------------------------------------------------------------------- metric definitions (single source of truth)
+METRICS = [
+    ("Gross Sales", "Value of goods sold before discounts; cancellations count negative.", "SUM(quantity * unit_price)", "any", "gold.fact_sales"),
+    ("Discount", "Promotion discount (store) or order discount (online), signed like quantity.", "SUM(discount_amount)", "any", "gold.fact_sales"),
+    ("Net Sales", "Revenue after discounts.", "Gross Sales - Discount", "any", "gold.fact_sales"),
+    ("Cost", "Product cost of the units sold, at current unit cost.", "SUM(quantity * unit_cost)", "any", "gold.fact_sales"),
+    ("Profit", "Net sales minus cost.", "Net Sales - Cost", "any", "gold.fact_sales"),
+    ("Margin %", "Share of net sales kept as profit; NULL when net sales is 0.", "Profit / Net Sales", "computed after aggregation", "gold.agg_sales_monthly_region"),
+    ("Growth %", "Change in net sales against the previous month of the same slice.", "(Net Sales - previous Net Sales) / previous Net Sales", "month", "gold.agg_sales_monthly_region"),
+    ("Return Rate %", "Returned units as a share of sold units, same period and slice.", "SUM(return quantity) / SUM(sold quantity)", "month, region, category", "gold.agg_returns_monthly"),
+    ("Return Value", "Retail value of returned units.", "SUM(return quantity * retail_price)", "any", "gold.fact_returns"),
+    ("Average Basket", "Net sales per basket: (customer, day) for store sales, order_id for online.", "Net Sales / baskets", "customer or member card", "gold.agg_customer_summary"),
+    ("Active Customers", "Distinct customers with an order event in the window.", "COUNT(DISTINCT customer)", "minute", "gold.agg_orders_per_minute"),
+    ("Orders per Minute", "Distinct orders with an ORDER_PLACED event in the minute.", "COUNT(DISTINCT order_id) WHERE ORDER_PLACED", "minute", "gold.agg_orders_per_minute"),
+    ("Revenue per Minute", "Placed order amount minus cancelled order amount in the minute.", "SUM(placed order_amount) - SUM(cancelled order_amount)", "minute", "gold.agg_orders_per_minute"),
+]
+
+
+def metric_definitions(spark, owner="Gold team"):
+    rows = [(name, definition, formula, grain, owner, source) for name, definition, formula, grain, source in METRICS]
+    return spark.createDataFrame(rows, "metric_name string, business_definition string, formula string, grain string, "
+                                       "owner string, source_table string")
