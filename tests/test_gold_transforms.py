@@ -65,3 +65,60 @@ def test_dim_customer_orders_a_late_change_and_keeps_last_version_of_a_day(spark
          .orderBy("effective_from").collect())
     assert [(x.customer_city, x.effective_from, x.effective_to) for x in v] == [
         ("A", d("1900-01-01"), d("2026-10-03")), ("B2", d("2026-10-03"), d("2026-10-08")), ("C", d("2026-10-08"), d("9999-12-31"))]
+
+
+# ----------------------------------------------------------------------------- fact_sales
+def test_fact_sales_has_one_row_per_store_line_and_online_event(gold):
+    assert gold["fact_sales"].count() == 7 + 3
+    assert gold["fact_sales"].select("sales_key").distinct().count() == 10
+
+
+def test_store_promotion_rules(gold):
+    s = rows_by(gold["fact_sales"].where("sales_channel = 'STORE'"), "txn_id")
+    promo_key = gold["dim_promotion"].where("promotion_id = 1").first().promotion_key
+    assert (s["t1"].gross_sales, s["t1"].discount_amount, s["t1"].net_sales, s["t1"].cost_amount, s["t1"].profit) == \
+           (D("6.00"), D("0.60"), D("5.40"), D("3.00"), D("2.40"))
+    assert s["t1"].promotion_key == promo_key
+    assert s["t3"].promotion_key is None and s["t3"].discount_amount == D("0.00")   # other region
+    assert s["t4"].promotion_key is None                                             # after the end date
+    assert s["t7"].discount_amount == D("0.20")                                      # on the end date
+
+
+def test_best_promotion_takes_the_highest_discount(spark, gold):
+    promos = spark.createDataFrame(
+        [(1, "Alpha 10% NW", "PERCENT_OFF", D("10.00"), d("1997-01-01"), d("1997-01-31"), "Alpha", "North West"),
+         (2, "Alpha 20% all", "PERCENT_OFF", D("20.00"), d("1997-01-01"), d("1997-01-31"), "Alpha", None),
+         (3, "Beta 50%", "PERCENT_OFF", D("50.00"), d("1997-01-01"), d("1997-01-31"), "Beta", None)],
+        "promotion_id int, promotion_name string, promotion_type string, discount_pct decimal(5,2), start_date date, "
+        "end_date date, product_brand string, sales_region string")
+    lines = spark.createDataFrame([("x", d("1997-01-05"), "Alpha", "North West")],
+                                  "_line_id string, _date date, _brand string, _region string")
+    best = T.best_promotion(lines, T.dim_promotion(promos)).collect()
+    assert len(best) == 1 and best[0].discount_pct == D("20.00")
+
+
+def test_cancellation_is_negative(gold):
+    o = rows_by(gold["fact_sales"].where("sales_channel = 'ONLINE'"), "event_id")
+    assert (o["e3"].sale_type, o["e3"].quantity, o["e3"].gross_sales, o["e3"].net_sales, o["e3"].profit) == \
+           ("ORDER_CANCELLED", -1, D("-5.00"), D("-5.00"), D("-2.00"))
+    assert (o["e1"].discount_amount, o["e1"].net_sales, o["e1"].profit) == (D("1.00"), D("19.00"), D("11.00"))
+
+
+def test_measure_totals(gold):
+    f = gold["fact_sales"]
+    assert [total(f, c) for c in T.MONEY_MEASURES] == [D("67.00"), D("1.80"), D("65.20"), D("32.00"), D("33.20")]
+    assert total(f, "net_sales", "sales_channel = 'STORE'") == D("46.20")
+    assert total(f, "net_sales", "sales_channel = 'ONLINE'") == D("19.00")
+
+
+def test_row_identities(gold):
+    f = gold["fact_sales"]
+    assert f.where("net_sales <> gross_sales - discount_amount OR profit <> net_sales - cost_amount").count() == 0
+
+
+def test_sales_join_the_customer_version_valid_on_the_sale_date(gold):
+    c = {x.customer_city: x.customer_key for x in gold["dim_customer"].where("customer_id = 1").collect()}
+    f = gold["fact_sales"]
+    assert f.where("txn_id = 't1'").first().customer_key == c["Seattle"]      # 1997 sale: original city
+    assert f.where("event_id = 'e1'").first().customer_key == c["Portland"]   # October 2026 order: latest city
+    assert f.where("customer_key = -1").count() == 0
