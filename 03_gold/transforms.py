@@ -227,3 +227,31 @@ def fact_sales(transactions, orders, products_dim, stores_dim, regions_dim, cust
     """One row per product line sold, from either a store receipt or an online order event."""
     return (store_sales(transactions, products_dim, stores_dim, regions_dim, customers_dim, promotions_dim)
             .unionByName(online_sales(orders, products_dim, stores_dim, customers_dim)))
+
+
+def fact_returns(returns, products_dim, stores_dim):
+    r = lookup(returns, products_dim, "product_id", "product_id",
+               {"product_key": "product_key", "retail_price": "_price", "unit_cost": "_cost"})
+    r = lookup(r, stores_dim, "store_id", "store_id", {"store_key": "store_key", "region_key": "region_key"})
+    return r.select(key("return_id").alias("return_key"), date_key("return_date").alias("date_key"), "product_key",
+                    "store_key", "region_key", "quantity", "return_reason",
+                    money(F.col("quantity") * F.col("_price")).alias("return_value"),
+                    money(F.col("quantity") * F.col("_cost")).alias("return_cost"))
+
+
+def fact_online_orders(orders, products_dim, stores_dim, customers_dim):
+    """Order event lines for the real-time dashboard (quantity and amounts as sent; is_cancelled tells the sign)."""
+    o = _online_lines(orders, products_dim, stores_dim, customers_dim)
+    return o.select(key("event_id").alias("order_event_key"), "event_id", "order_id", "event_type",
+                    (F.col("event_type") == "ORDER_CANCELLED").alias("is_cancelled"),
+                    F.col("event_timestamp").alias("event_ts"), F.date_trunc("minute", "event_timestamp").alias("event_minute"),
+                    date_key("event_date").alias("date_key"), "customer_key", "product_key", "store_key", "region_key",
+                    "quantity", "unit_price", "discount_amount", "order_amount", "payment_method")
+
+
+def fact_inventory_events(events, products_dim, stores_dim):
+    e = lookup(events, products_dim, "product_id", "product_id", {"product_key": "product_key"})
+    e = lookup(e, stores_dim, "store_id", "store_id", {"store_key": "store_key"})
+    return e.select(key("event_id").alias("inventory_event_key"), "event_id", F.col("event_timestamp").alias("event_ts"),
+                    date_key("event_date").alias("date_key"), "store_key", "product_key", "event_type",
+                    "quantity_change", "reason_code")
