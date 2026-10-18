@@ -51,3 +51,37 @@ def typed(df, spec):
 
 def sql_list(values):
     return ", ".join("'" + v + "'" for v in values)
+
+
+# ----------------------------------------------------------------------------- stage helpers
+def base_stage(dataset, columns, optional=()):
+    """Bronze rows as trimmed strings (_raw_<col>) with exact duplicates removed.
+
+    `columns` must exist in Bronze (a missing one stops the update: broken contract). `optional` columns may be absent.
+    Also adds _raw_record (the raw values as JSON, kept in quarantine), _source and _rescued_data."""
+    b = spark().read.table(bronze_name(dataset))
+    raw = [text(b, c).alias(f"_raw_{c}") for c in columns] + [text(b, c, True).alias(f"_raw_{c}") for c in optional]
+    source = F.coalesce(text(b, "_source_file", True), F.concat_ws("/", F.col("_source_system"), F.col("_batch_id")))
+    s = b.select(*raw, text(b, "_rescued_data", True).alias("_rescued_data"), source.alias("_source"),
+                 F.to_json(F.struct(*[text(b, c).alias(c) for c in columns], *[text(b, c, True).alias(c) for c in optional])).alias("_raw_record"), F.col("_ingested_at"))
+    w = Window.partitionBy(*[f"_raw_{c}" for c in columns]).orderBy("_ingested_at", "_source")
+    return s.withColumn("_dup_rn", F.row_number().over(w)).filter("_dup_rn = 1")
+
+
+def known_flag(df, key, ref_df, ref_key, flag):
+    """Adds a boolean column `flag`: does df[key] exist in ref_df[ref_key]? NULL keys give FALSE."""
+    k, h = f"_k_{flag}", f"_h_{flag}"
+    keys = ref_df.select(F.col(ref_key).alias(k)).where(F.col(k).isNotNull()).groupBy(k).agg(F.max(F.lit(True)).alias(h))
+    return df.join(F.broadcast(keys), F.col(key) == F.col(k), "left").withColumn(flag, F.coalesce(F.col(h), F.lit(False)))
+
+
+def keep_latest(df, keys):
+    """One row per business key: the one Bronze loaded last."""
+    w = Window.partitionBy(*keys).orderBy(F.col("_ingested_at").desc(), F.col("_source").desc())
+    return df.withColumn("_keep_rn", F.row_number().over(w)).filter("_keep_rn = 1")
+
+
+def meta(with_file=False):
+    """Metadata columns every clean table ends with; source_file only for transactions and returns."""
+    cols = [F.col("_ingested_at").alias("ingestion_ts"), F.col("_dq_flags").alias("dq_flags")]
+    return [F.col("_source").alias("source_file")] + cols if with_file else cols
