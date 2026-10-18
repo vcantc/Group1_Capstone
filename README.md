@@ -26,6 +26,18 @@ An Azure Databricks lakehouse for the Maven Market retail dataset. Data arrives 
   batch/silver_batch.py           calendar, regions, stores, promotions, transactions, returns
   batch/silver_mongo.py           customers_changes, products
   streaming/silver_kafka.py       online_orders, inventory_events
+03_gold/
+  transforms.py                   every Gold transformation as a plain DataFrame function (shared with the unit tests)
+  common.py                       Silver and Gold table names, table comments
+  batch/gold_dimensions.py        dim_date, dim_region, dim_store, dim_product, dim_promotion, dim_customer (SCD2)
+  batch/gold_facts.py             fact_sales, fact_returns, fact_inventory_events
+  batch/gold_aggregates.py        agg_* business tables, metric_definitions
+  streaming/gold_stream.py        fact_online_orders, agg_orders_per_minute, agg_payment_mix_minute
+  01_gold_governance.py           region filter, masks, tags, secure views gold.v_*, grants
+  02_gold_tests.py                Gold validation -> logging.gold_test_results
+  dashboards/*.sql                one dataset per file, read by the dashboards and by the tests
+  persona_tests.sql               queries to run as each persona (evidence)
+tests/                            pytest unit tests for transforms.py on a hand-made fixture
 maven_market_synthetic_data.zip   synthetic source data and the answer key of planted defects
 ```
 
@@ -108,6 +120,8 @@ What the data contains:
    1. Run `01_bronze/kafka/01_kafka_event_generator` (parameters `duration_sec`, `orders_per_sec`).
    2. Run `01_bronze/kafka/02_kafka_bronze_ingest`. It can be scheduled every few minutes.
 5. **Silver:** run the Silver pipeline (see below).
+6. **Gold:** run the `gold_batch` pipeline, then start `gold_stream` (it joins to the dimensions of `gold_batch`).
+7. **Governance and tests:** run `03_gold/01_gold_governance`, then `03_gold/02_gold_tests`.
 
 Each ingestion notebook is idempotent: a rerun adds 0 rows.
 
@@ -208,6 +222,63 @@ Compare what Silver rejected or flagged with the planted defects:
 - **Kafka:** `logging.kafka_answer_key`
 
 Rejected rows are in `quarantine.<table>`, with the failed rule names in the `reasons` column. Warnings are in `silver.<table>.dq_flags`. Pass and fail counts per rule are in the pipeline event log.
+
+## Gold
+
+A star schema built by two Lakeflow Declarative Pipelines. Gold reads only `silver.*`. Every transformation lives in `03_gold/transforms.py`, so the pipelines and the unit tests run the same code.
+
+### Pipeline settings
+
+| Setting | `gold_batch` | `gold_stream` |
+|---|---|---|
+| Root folder | `03_gold` | `03_gold` |
+| Source folder | `batch/` | `streaming/` |
+| Default catalog / schema | your catalog / `gold` | your catalog / `gold` |
+| Configuration | `source_catalog` (required), `customer_cdc_mode` (optional) | `source_catalog` (required) |
+| Trigger | after the Silver pipeline | every few minutes, or continuous for the demo |
+
+### Model
+
+- **Keys:** every surrogate key is `xxhash64` of the business key, so a rebuild gives the same keys. Every dimension has an `UNKNOWN` row with key `-1`, so a fact never loses a row.
+- **Dimensions:** `dim_date` (`date_key` yyyymmdd), `dim_region`, `dim_store`, `dim_product` (SCD1), `dim_promotion` and `dim_customer` (SCD2).
+- **`dim_customer`:**
+  - Each version has `effective_from`, `effective_to` (end exclusive) and `is_current`.
+  - The first version is valid from `1900-01-01`, because source change dates are in 2026 and sales are 1997 to 1998.
+  - Versions are ordered by `last_modified`, so a late change lands in the right place.
+  - Two versions on the same day become one (the later).
+- **`fact_sales`:** one row per product line sold, from either a store receipt or an online order event.
+  - Store prices and costs are the current product values.
+  - A store line gets the matching promotion with the highest `discount_pct`. A promotion matches on brand, date range, and region (or all regions).
+  - An `ORDER_CANCELLED` line has a negative quantity, so it reduces every total.
+- **Other facts:** `fact_returns`, `fact_online_orders` (streaming), `fact_inventory_events`.
+- **Business tables:** the `agg_*` materialized views and `metric_definitions`, which holds one definition per KPI. Ratios are fractions (0.25 = 25%).
+
+### Governance
+
+`01_gold_governance` applies the policies through secure views `gold.v_*`, because the pipelines own the Gold tables. The views also give the columns business names for the dashboards.
+- **Row filter:** `gold.region_filter`, driven by `gold.region_access`. The groups `data_engineers`, `executives`, `admins` and `analysts` map to `ALL`. Add a regional manager with the notebook parameters.
+- **Masks:**
+  - `gold.mask_pii` shows PII in clear only to data engineers and admins.
+  - `gold.mask_financial` hides cost, profit and margin from analysts.
+- **Tags:** the tag key `classification` takes the values `PII`, `FINANCIAL`, `INTERNAL` or `PUBLIC`.
+- **Grants:** readers get `SELECT` on the views only.
+- **Blockers:** anything the workspace refuses is listed at the end of the run, for the works / blocked note.
+
+### Tests
+
+- **`02_gold_tests`** covers keys and grain, SCD2, row counts, the unit bridge (into `logging.gold_reconciliation`), measure identities and aggregate tie-out. It also checks dashboard parity against independent queries on Silver, defect leakage and freshness.
+  - Results go to `logging.gold_test_results`.
+  - A failed `critical` test fails the task.
+- **`pytest tests`** runs the known-answer fixture locally and in CI (`.github/workflows/gold-unit-tests.yml`). It needs Java 17 and `requirements-dev.txt`.
+- **`persona_tests.sql`** holds the queries to run as each persona for evidence.
+
+### Known limitations
+
+1. Price and cost are current values, so historical margins use today's cost.
+2. A store basket is a customer and day, because store transactions have no receipt id.
+3. The first customer version is valid from 1900-01-01.
+4. Customer-attributed sales exclude rows with an unknown customer.
+5. `customer_cdc_mode = auto_cdc` uses the declarative AUTO CDC flow. It needs `silver.customers_changes` to be a streaming table. Today it is a materialized view, so the default mode builds SCD2 from the version rows.
 
 ## Contributing
 
