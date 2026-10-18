@@ -139,3 +139,32 @@ record("B5", "rows", "store units: silver = gold", "critical", silver_units, gol
 record("B5", "rows", "online units: silver placed - cancelled = gold", "critical", online_silver, online_gold,
        online_silver == online_gold, abs((online_silver or 0) - (online_gold or 0)))
 record("B5", "rows", "duplicates removed is not negative", "warn", ">= 0", removed, removed >= 0)
+
+# COMMAND ----------
+
+# MAGIC %md ## C. Measure integrity
+
+# COMMAND ----------
+
+expect_zero("C1", "measures", "net_sales = gross_sales - discount_amount",
+            "SELECT count_if(net_sales <> gross_sales - discount_amount) FROM gold.fact_sales")
+expect_zero("C2", "measures", "profit = net_sales - cost_amount",
+            "SELECT count_if(profit <> net_sales - cost_amount) FROM gold.fact_sales")
+expect_zero("C3", "measures", "unit_price > 0, unit_cost >= 0, quantity <> 0",
+            "SELECT count_if(NOT (unit_price > 0 AND unit_cost >= 0 AND quantity <> 0)) FROM gold.fact_sales")
+expect_zero("C3", "measures", "quantity sign matches sale_type",
+            "SELECT count_if((sale_type = 'ORDER_CANCELLED') <> (quantity < 0)) FROM gold.fact_sales")
+expect_zero("C4", "measures", "store discount between 0 and gross sales",
+            "SELECT count_if(NOT (discount_amount BETWEEN 0 AND gross_sales)) FROM gold.fact_sales WHERE sales_channel = 'STORE'")
+expect_equal("C5", "measures", "store gross sales recomputed from Silver",
+             "SELECT sum(t.quantity * p.product_retail_price) FROM silver.transactions t JOIN silver.products p USING (product_id)",
+             "SELECT sum(gross_sales) FROM gold.fact_sales WHERE sales_channel = 'STORE'", tolerance=0.01)
+# Lines flagged ord_amount_consistent in Silver were sent with a wrong order_amount; Gold rebuilds net from price,
+# quantity and discount, so those rows differ on purpose and are reported as a warning instead.
+ONLINE_DIFF = ("FROM gold.fact_sales f JOIN silver.online_orders o USING (event_id) WHERE f.sales_channel = 'ONLINE' "
+               "AND abs(f.net_sales - CASE WHEN o.event_type = 'ORDER_CANCELLED' THEN -o.order_amount ELSE o.order_amount END) > 0.01")
+expect_zero("C6", "measures", "online net_sales = signed order_amount",
+            f"SELECT count(*) {ONLINE_DIFF} AND coalesce(o.dq_flags, '') NOT LIKE '%ord_amount_consistent%'")
+expect_zero("C6", "measures", "online lines with a wrong order_amount in the source", f"SELECT count(*) {ONLINE_DIFF}", "warn")
+expect_zero("C7", "measures", "row margin outside -100% to 100%",
+            "SELECT count_if(net_sales <> 0 AND abs(profit / net_sales) > 1) FROM gold.fact_sales", "warn")
