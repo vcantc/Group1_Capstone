@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv*/
+
+# Databricks / local tooling
+.databricks/
+.idea/
+.vscode/
+.DS_Store
+
+# Secrets and local settings (secrets live in Azure Key Vault, never in the repo)
+.env
+*.pem
+*.key
+secrets*.json
+
+# Test output and generated data
+tests/work*/
+spark-warehouse/
+metastore_db/
+derby.log
+*.log
