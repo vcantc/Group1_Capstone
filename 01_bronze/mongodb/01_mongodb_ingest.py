@@ -68,3 +68,8 @@ def ingest_collection(collection):
 for collection in ("customers", "products"):
     ingest_collection(collection)
 client.close()
+
+# COMMAND ----------
+
+document_table("customers", "Customer documents from MongoDB, every version kept.", "one row per document version", "MONGODB")
+document_table("products", "Product documents from MongoDB, every version kept.", "one row per document version", "MONGODB")
