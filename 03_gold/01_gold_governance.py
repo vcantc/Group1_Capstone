@@ -75,3 +75,95 @@ RETURN CASE WHEN is_account_group_member('{GROUPS["analysts"]}')
                  AND NOT (is_account_group_member('{GROUPS["engineers"]}') OR is_account_group_member('{GROUPS["admins"]}'))
             THEN NULL ELSE value END
 """)
+
+# COMMAND ----------
+
+# MAGIC %md ## Secure views with business names (semantic layer)
+# MAGIC Each view: `(name, FROM clause, region column or None, [(expression, business name, kind)])`; kind `pii` or `fin` applies a mask.
+
+# COMMAND ----------
+
+SALES = [("quantity", "Units", None), ("gross_sales", "Gross Sales", None), ("discount_amount", "Discount", None),
+         ("net_sales", "Net Sales", None), ("cost_amount", "Cost", "fin"), ("profit", "Profit", "fin"),
+         ("margin_pct", "Margin %", "fin"), ("growth_pct", "Growth %", None)]
+
+VIEWS = [
+    ("v_sales_monthly_region", "agg_sales_monthly_region", "sales_region",
+     [("year_month", "Month", None), ("sales_region", "Region", None), ("sales_channel", "Channel", None), *SALES]),
+    ("v_sales_monthly_category", "agg_sales_monthly_category", None,
+     [("year_month", "Month", None), ("product_category", "Category", None), ("sales_channel", "Channel", None), *SALES]),
+    ("v_sales_daily_store", "agg_sales_daily_store a JOIN dim_store s USING (store_key) JOIN dim_date d USING (date_key)",
+     "a.sales_region",
+     [("d.date", "Date", None), ("s.store_name", "Store", None), ("s.store_city", "City", None), ("a.sales_region", "Region", None),
+      ("a.quantity", "Units", None), ("a.net_sales", "Net Sales", None), ("a.profit", "Profit", "fin")]),
+    ("v_store_sales", "agg_store_sales a JOIN dim_store s USING (store_key)", "a.sales_region",
+     [("a.year", "Year", None), ("s.store_name", "Store", None), ("s.store_city", "City", None), ("a.sales_region", "Region", None),
+      ("a.quantity", "Units", None), ("a.net_sales", "Net Sales", None), ("a.profit", "Profit", "fin"), ("a.rank_in_year", "Rank", None)]),
+    ("v_product_sales", "agg_product_sales a JOIN dim_product p USING (product_key)", None,
+     [("a.year", "Year", None), ("p.product_name", "Product", None), ("p.product_brand", "Brand", None),
+      ("p.product_category", "Category", None), ("a.quantity", "Units", None), ("a.net_sales", "Net Sales", None),
+      ("a.profit", "Profit", "fin"), ("a.rank_in_year", "Rank", None)]),
+    ("v_returns_monthly", "agg_returns_monthly", "sales_region",
+     [("year_month", "Month", None), ("sales_region", "Region", None), ("product_category", "Category", None),
+      ("return_qty", "Returned Units", None), ("return_value", "Return Value", None), ("sold_qty", "Sold Units", None),
+      ("return_rate_pct", "Return Rate %", None), ("return_value_pct", "Return Value %", None)]),
+    ("v_returns_by_reason", "agg_returns_by_reason", None,
+     [("year_month", "Month", None), ("return_reason", "Reason", None), ("product_category", "Category", None),
+      ("return_qty", "Returned Units", None), ("return_value", "Return Value", None)]),
+    ("v_customer_summary", "agg_customer_summary", None,
+     [("customer_id", "Customer ID", None), ("member_card", "Member Card", None), ("first_purchase_date", "First Purchase", None),
+      ("last_purchase_date", "Last Purchase", None), ("purchase_days", "Purchase Days", None),
+      ("lifetime_net_sales", "Lifetime Net Sales", None), ("avg_basket_value", "Average Basket", None),
+      ("is_repeat_customer", "Repeat Customer", None)]),
+    ("v_loyalty_mix", "agg_loyalty_mix", None,
+     [("member_card", "Member Card", None), ("customers", "Customers", None), ("net_sales", "Net Sales", None),
+      ("avg_basket_value", "Average Basket", None)]),
+    ("v_orders_per_minute", "agg_orders_per_minute", None,
+     [("event_minute", "Minute", None), ("orders_placed", "Orders", None), ("order_lines", "Order Lines", None),
+      ("orders_cancelled", "Cancelled Orders", None), ("revenue", "Revenue", None),
+      ("active_customers", "Active Customers", None), ("latest_event_ts", "Latest Event", None)]),
+    ("v_payment_mix_minute", "agg_payment_mix_minute", None,
+     [("event_minute", "Minute", None), ("payment_method", "Payment Method", None), ("orders", "Orders", None),
+      ("revenue", "Revenue", None)]),
+    ("v_online_orders", "fact_online_orders f JOIN dim_region r USING (region_key) JOIN dim_store s USING (store_key)",
+     "r.sales_region",
+     [("f.event_ts", "Event Time", None), ("f.order_id", "Order ID", None), ("f.event_type", "Event Type", None),
+      ("r.sales_region", "Region", None), ("s.store_name", "Store", None), ("f.quantity", "Units", None),
+      ("f.order_amount", "Order Amount", None), ("f.payment_method", "Payment Method", None)]),
+    ("v_sales", "fact_sales f JOIN dim_date d USING (date_key) JOIN dim_region r USING (region_key) "
+                "JOIN dim_store s USING (store_key) JOIN dim_product p USING (product_key)", "r.sales_region",
+     [("d.date", "Date", None), ("d.year_month", "Month", None), ("f.sales_channel", "Channel", None),
+      ("f.sale_type", "Sale Type", None), ("r.sales_region", "Region", None), ("s.store_name", "Store", None),
+      ("p.product_name", "Product", None), ("p.product_category", "Category", None), ("f.quantity", "Units", None),
+      ("f.unit_price", "Unit Price", None), ("f.gross_sales", "Gross Sales", None), ("f.discount_amount", "Discount", None),
+      ("f.net_sales", "Net Sales", None), ("f.unit_cost", "Unit Cost", "fin"), ("f.cost_amount", "Cost", "fin"),
+      ("f.profit", "Profit", "fin")]),
+    ("v_customers", "dim_customer", None,
+     [("customer_id", "Customer ID", None), ("first_name", "First Name", "pii"), ("last_name", "Last Name", "pii"),
+      ("email", "Email", "pii"), ("phone", "Phone", "pii"), ("birthdate", "Birthdate", "pii"),
+      ("customer_address", "Address", "pii"), ("customer_postal_code", "Postal Code", "pii"),
+      ("customer_city", "City", None), ("customer_state_province", "State", None), ("customer_country", "Country", None),
+      ("member_card", "Member Card", None), ("effective_from", "Valid From", None), ("effective_to", "Valid To", None),
+      ("is_current", "Is Current", None)]),
+]
+
+
+def column(expr, name, kind):
+    if kind == "pii":
+        expr = f"{G}.mask_pii(CAST({expr} AS STRING))"
+    elif kind == "fin":
+        expr = f"{G}.mask_financial({expr})"
+    return f"{expr} AS `{name}`"
+
+
+def qualify(from_clause):
+    """Prefix every Gold table in a FROM clause with the catalog and schema."""
+    words = from_clause.split()
+    return " ".join(f"{G}.{w}" if i in (0,) or words[i - 1] == "JOIN" else w for i, w in enumerate(words))
+
+
+for name, source, region, cols in VIEWS:
+    where = f"WHERE {G}.region_filter({region})" if region else ""
+    run(f"CREATE OR REPLACE VIEW {G}.{name} COMMENT 'Secure business view for dashboards: masks and the region filter applied.' "
+        f"AS SELECT {', '.join(column(*c) for c in cols)} FROM {qualify(source)} {where}", f"view {name}")
+print("views:", [v[0] for v in VIEWS])
