@@ -26,3 +26,28 @@ SECRET_NAMES = ["Mongo-host", "Mongo-user", "Mongo-password",
                 "confluent-bootstrap", "confluent-api-key", "confluent-api-secret", "access-key"]
 
 INGESTION_LOG_TABLE = f"{CATALOG}.{LOGGING}.bronze_ingestion_log"
+
+# COMMAND ----------
+
+import uuid
+from datetime import datetime, timezone
+
+
+def secret(name):
+    """Secret value without invisible characters (a pasted secret can carry a leading null byte)."""
+    value = dbutils.secrets.get(SECRET_SCOPE, name)
+    return "".join(c for c in value if c.isprintable() and ord(c) < 127).strip()
+
+
+# Storage access: the account key comes from Key Vault and is only set on this Spark session
+spark.conf.set(f"fs.azure.account.key.{STORAGE_ACCOUNT}.dfs.core.windows.net", secret("access-key"))
+
+
+def abfss(container, path=""):
+    base = f"abfss://{container}@{STORAGE_ACCOUNT}.dfs.core.windows.net"
+    return f"{base}/{path}" if path else base
+
+
+LANDING    = abfss(dbutils.widgets.get("landing_container").strip())
+CHECKPOINT = abfss(dbutils.widgets.get("checkpoint_container").strip())
+REFERENCE  = abfss(dbutils.widgets.get("reference_container").strip())
