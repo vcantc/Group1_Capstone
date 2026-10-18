@@ -85,3 +85,51 @@ def meta(with_file=False):
     """Metadata columns every clean table ends with; source_file only for transactions and returns."""
     cols = [F.col("_ingested_at").alias("ingestion_ts"), F.col("_dq_flags").alias("dq_flags")]
     return [F.col("_source").alias("source_file")] + cols if with_file else cols
+
+
+# ----------------------------------------------------------------------------- publish
+def publish(name, stage, quarantine, warn, select, comment, keep=None, stream=False):
+    """Registers {name}_stage (view), {name}_checked (temporary, expectations), silver.{name} and quarantine.{name}.
+
+    stage()      DataFrame with typed columns, helper flags used by the rules, _raw_record, _source, _ingested_at
+    quarantine   {rule: condition} rows failing any of these go to quarantine
+    warn         {rule: condition} failures are counted and written to dq_flags
+    select       function(df) -> the final columns
+    keep         optional function(df) applied to the good rows only (for example latest version per key)"""
+    read = dlt.read_stream if stream else dlt.read
+    contract = {f"{name}_bronze_lineage": "_ingested_at IS NOT NULL"}
+
+    def failed(rules):
+        return [F.when(~F.coalesce(F.expr(cond), F.lit(False)), F.lit(rule)) for rule, cond in rules.items()]
+
+    @dlt.view(name=f"{name}_stage")
+    def _stage():
+        flags = F.concat_ws(",", *failed(warn)) if warn else F.lit("")
+        return (stage().withColumn("_fail_reasons", F.filter(F.array(*failed(quarantine)), lambda x: x.isNotNull()))
+                       .withColumn("_dq_flags", F.when(flags == "", F.lit(None).cast("string")).otherwise(flags)))
+
+    def _checked():
+        return read(f"{name}_stage")
+
+    for expect, rules in ((dlt.expect_all_or_fail, contract), (dlt.expect_all_or_drop, quarantine), (dlt.expect_all, warn)):
+        if rules:
+            _checked = expect(rules)(_checked)
+    dlt.table(name=f"{name}_checked", temporary=True, comment=f"Rule evaluation for {name}; not published.")(_checked)
+
+    @dlt.table(name=name, comment=comment, table_properties={"quality": "silver"})
+    def _clean():
+        good = read(f"{name}_checked").filter(F.size("_fail_reasons") == 0)
+        return select(keep(good) if keep else good)
+
+    @dlt.table(name=f"quarantine.{name}", table_properties={"quality": "quarantine"},
+               comment=f"Rows rejected from silver.{name} with the failed rule names and the raw record. Engineers only.")
+    def _quarantine():
+        return (read(f"{name}_stage").filter(F.size("_fail_reasons") > 0)
+                .select(F.lit(name).alias("dataset"), F.col("_fail_reasons").alias("reasons"),
+                        F.col("_raw_record").alias("raw_record"), F.col("_source").alias("source_file"),
+                        F.col("_ingested_at").alias("ingestion_ts")))
+
+
+def describe(purpose, grain, source, extra=""):
+    """Table comment: purpose, grain, source, owner and where the quality rules live."""
+    return f"Purpose: {purpose} Grain: {grain} Source: {source} Owner: Silver team. Quality: rules in this file. {extra}".strip()
