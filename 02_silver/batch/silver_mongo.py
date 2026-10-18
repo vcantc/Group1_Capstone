@@ -48,3 +48,33 @@ publish("customers_changes",
         comment=describe("Cleaned customer versions, the input for the SCD2 customer dimension in Gold.",
                          "one row per customer_id and last_modified", "bronze MongoDB customers",
                          "Contains personal data (PII); see the governance script for masks and tags."))
+
+# ----------------------------------------------------------------------------- products
+PRODUCTS = {"product_id": "int", "product_brand": "text", "product_name": "text", "product_sku": "text",
+            "product_retail_price": "decimal(10,2)", "product_cost": "decimal(10,2)", "product_weight": "double",
+            "recyclable": "flag", "low_fat": "flag", "product_category": "text", "last_modified": "timestamp"}
+
+
+def products_stage():
+    s = typed(base_stage("products", [c for c in PRODUCTS if c != "product_category"], optional=("product_category",)), PRODUCTS)
+    # lowest product_id that uses the same SKU, to flag a SKU shared by two products
+    return s.withColumn("_sku_min_product_id", F.min("product_id").over(Window.partitionBy("product_sku")))
+
+
+def latest_version(d):
+    w = Window.partitionBy("product_id").orderBy(F.col("last_modified").desc(), F.col("_ingested_at").desc())
+    return d.withColumn("_prod_rn", F.row_number().over(w)).filter("_prod_rn = 1")
+
+
+publish("products", products_stage,
+        quarantine={"prod_id_valid": "product_id IS NOT NULL",
+                    "prod_last_modified_valid": "last_modified IS NOT NULL",
+                    "prod_price_positive": "product_retail_price > 0"},
+        warn={"prod_cost_not_above_price": "product_cost IS NULL OR product_retail_price IS NULL OR product_cost <= product_retail_price",
+              "prod_brand_category_present": "product_brand IS NOT NULL AND product_category IS NOT NULL",
+              "prod_weight_non_negative": "product_weight IS NULL OR product_weight >= 0",
+              "prod_sku_unique": "product_sku IS NULL OR product_id IS NULL OR _sku_min_product_id = product_id"},
+        select=lambda d: d.select(*PRODUCTS, *meta()),
+        keep=latest_version,
+        comment=describe("Current product master data.", "one row per product_id (latest version)", "bronze MongoDB products",
+                         "recyclable and low_fat are BOOLEAN. Cost and margin columns are FINANCIAL."))
