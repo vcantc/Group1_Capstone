@@ -255,3 +255,52 @@ def fact_inventory_events(events, products_dim, stores_dim):
     return e.select(key("event_id").alias("inventory_event_key"), "event_id", F.col("event_timestamp").alias("event_ts"),
                     date_key("event_date").alias("date_key"), "store_key", "product_key", "event_type",
                     "quantity_change", "reason_code")
+
+
+# ----------------------------------------------------------------------------- business tables
+MONEY_MEASURES = ["gross_sales", "discount_amount", "net_sales", "cost_amount", "profit"]
+
+
+def _label(c):
+    """A slice column for group-bys: NULL becomes 'UNKNOWN' so outer joins between slices line up."""
+    return F.coalesce(F.col(c), F.lit("UNKNOWN"))
+
+
+def with_slices(df, dates_dim, products_dim, regions_dim):
+    """Adds year, year_month, _month (first day), sale_date, product_category and sales_region from the dimensions."""
+    d = lookup(df, dates_dim, "date_key", "date_key", {"year": "year", "year_month": "year_month", "date": "sale_date"})
+    d = lookup(d, products_dim, "product_key", "product_key", {"product_category": "product_category"})
+    d = lookup(d, regions_dim, "region_key", "region_key", {"sales_region": "sales_region"})
+    return (d.withColumn("year_month", _label("year_month")).withColumn("product_category", _label("product_category"))
+             .withColumn("sales_region", _label("sales_region")).withColumn("_month", F.trunc("sale_date", "month")))
+
+
+def _sales_measures():
+    return [F.sum("quantity").alias("quantity"), *[money(F.sum(c)).alias(c) for c in MONEY_MEASURES]]
+
+
+def agg_sales_monthly(sliced, slice_col):
+    """year_month x slice_col x sales_channel: measures, margin_pct and growth_pct (net_sales vs the previous month of
+    the same slice and channel; NULL when that month has no sales)."""
+    keys = ["year_month", slice_col, "sales_channel"]
+    a = sliced.groupBy(*keys).agg(*_sales_measures(), F.min("_month").alias("_month"))
+    prev = a.select(F.col(slice_col).alias("_pv_slice"), F.col("sales_channel").alias("_pv_channel"),
+                    F.add_months("_month", 1).alias("_pv_next"), F.col("net_sales").alias("_pv_net"))
+    same = ((F.col(slice_col) == F.col("_pv_slice")) & (F.col("sales_channel") == F.col("_pv_channel"))
+            & (F.col("_month") == F.col("_pv_next")))
+    a = a.join(prev, same, "left")
+    return a.select(*keys, "quantity", *MONEY_MEASURES, ratio("profit", "net_sales").alias("margin_pct"),
+                    ratio(F.col("net_sales") - F.col("_pv_net"), F.col("_pv_net")).alias("growth_pct"))
+
+
+def agg_sales_daily_store(sliced):
+    # sales_region is carried (one per store) so the regional row filter can apply
+    return sliced.groupBy("date_key", "store_key", "sales_region").agg(
+        F.sum("quantity").alias("quantity"), money(F.sum("net_sales")).alias("net_sales"), money(F.sum("profit")).alias("profit"))
+
+
+def agg_ranked(sliced, key_col, extra=()):
+    """key_col x year with rank_in_year by net_sales (1 = highest)."""
+    a = sliced.groupBy(key_col, "year", *extra).agg(
+        F.sum("quantity").alias("quantity"), money(F.sum("net_sales")).alias("net_sales"), money(F.sum("profit")).alias("profit"))
+    return a.withColumn("rank_in_year", F.rank().over(Window.partitionBy("year").orderBy(F.col("net_sales").desc())))
