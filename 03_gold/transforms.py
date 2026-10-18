@@ -322,3 +322,40 @@ def agg_returns_by_reason(returns, dates_dim, products_dim, regions_dim):
     r = with_slices(returns, dates_dim, products_dim, regions_dim)
     return r.groupBy("year_month", "return_reason", "product_category").agg(
         F.sum("quantity").alias("return_qty"), money(F.sum("return_value")).alias("return_value"))
+
+
+def customer_stats(sales, customers_dim):
+    """One row per current customer with lifetime sales over all their versions and the basket count.
+
+    A basket is a (customer, day) for store rows (no receipt id in the source) and an order_id for online rows.
+    Cancellations reduce net sales but are not purchases. Rows with the UNKNOWN customer are not attributed."""
+    ids = customers_dim.where(F.col("customer_id").isNotNull()).select("customer_key", "customer_id")
+    s = sales.join(F.broadcast(ids), "customer_key")
+    bought = F.col("sale_type") != "ORDER_CANCELLED"
+    basket = (F.when(F.col("sales_channel") == "STORE", F.concat(F.lit("S-"), F.col("date_key").cast("string")))
+               .otherwise(F.concat(F.lit("O-"), F.col("order_id"))))
+    day = F.to_date("sale_ts")
+    per = s.groupBy("customer_id").agg(
+        money(F.sum("net_sales")).alias("lifetime_net_sales"), F.countDistinct(F.when(bought, basket)).alias("baskets"),
+        F.countDistinct(F.when(bought, day)).alias("purchase_days"),
+        F.min(F.when(bought, day)).alias("first_purchase_date"), F.max(F.when(bought, day)).alias("last_purchase_date"))
+    current = customers_dim.where("is_current").select("customer_id", "member_card")
+    out = current.join(per, "customer_id", "left")
+    return (out.withColumn("lifetime_net_sales", F.coalesce(F.col("lifetime_net_sales"), F.lit(0).cast("decimal(18,2)")))
+               .withColumn("baskets", F.coalesce(F.col("baskets"), F.lit(0)))
+               .withColumn("purchase_days", F.coalesce(F.col("purchase_days"), F.lit(0))))
+
+
+def agg_customer_summary(stats):
+    return stats.select("customer_id", "member_card", "first_purchase_date", "last_purchase_date", "purchase_days",
+                        "lifetime_net_sales",
+                        money(F.when(F.col("baskets") > 0, F.col("lifetime_net_sales") / F.col("baskets"))).alias("avg_basket_value"),
+                        (F.col("purchase_days") > 1).alias("is_repeat_customer"))
+
+
+def agg_loyalty_mix(stats):
+    a = stats.groupBy(_label("member_card").alias("member_card")).agg(
+        F.count("*").alias("customers"), money(F.sum("lifetime_net_sales")).alias("net_sales"),
+        F.sum("baskets").alias("_baskets"))
+    return a.select("member_card", "customers", "net_sales",
+                    money(F.when(F.col("_baskets") > 0, F.col("net_sales") / F.col("_baskets"))).alias("avg_basket_value"))
