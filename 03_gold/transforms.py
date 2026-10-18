@@ -304,3 +304,21 @@ def agg_ranked(sliced, key_col, extra=()):
     a = sliced.groupBy(key_col, "year", *extra).agg(
         F.sum("quantity").alias("quantity"), money(F.sum("net_sales")).alias("net_sales"), money(F.sum("profit")).alias("profit"))
     return a.withColumn("rank_in_year", F.rank().over(Window.partitionBy("year").orderBy(F.col("net_sales").desc())))
+
+
+def agg_returns_monthly(returns, sliced_sales, dates_dim, products_dim, regions_dim):
+    """Returns against sold units and net sales of the same month, region and category."""
+    keys = ["year_month", "sales_region", "product_category"]
+    r = with_slices(returns, dates_dim, products_dim, regions_dim).groupBy(*keys).agg(
+        F.sum("quantity").alias("return_qty"), money(F.sum("return_value")).alias("return_value"))
+    s = sliced_sales.groupBy(*keys).agg(F.sum("quantity").alias("sold_qty"), money(F.sum("net_sales")).alias("_net"))
+    a = r.join(s, keys, "full").fillna(0, subset=["return_qty", "return_value", "sold_qty"])
+    return a.select(*keys, "return_qty", "return_value", "sold_qty",
+                    ratio("return_qty", "sold_qty").alias("return_rate_pct"),
+                    ratio("return_value", "_net").alias("return_value_pct"))
+
+
+def agg_returns_by_reason(returns, dates_dim, products_dim, regions_dim):
+    r = with_slices(returns, dates_dim, products_dim, regions_dim)
+    return r.groupBy("year_month", "return_reason", "product_category").agg(
+        F.sum("quantity").alias("return_qty"), money(F.sum("return_value")).alias("return_value"))
