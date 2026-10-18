@@ -55,3 +55,44 @@ def lookup(df, dim, left_col, dim_col, take):
         v = F.col(f"_lk_{c}")
         out = out.withColumn(name, F.coalesce(v, F.lit(UNKNOWN_KEY)) if name.endswith("_key") else v)
     return out.drop("_lk_id", *[f"_lk_{c}" for c in take])
+
+
+# ----------------------------------------------------------------------------- dimensions
+def dim_date(calendar):
+    d = F.col("date")
+    out = calendar.where(d.isNotNull()).select(
+        date_key(d).alias("date_key"), d.alias("date"), F.year(d).alias("year"), F.quarter(d).alias("quarter"),
+        F.month(d).alias("month"), F.date_format(d, "MMMM").alias("month_name"),
+        F.date_format(d, "yyyy-MM").alias("year_month"), F.weekofyear(d).alias("week_of_year"),
+        F.dayofmonth(d).alias("day_of_month"), (F.expr("weekday(`date`)") + 1).alias("day_of_week"),   # 1 = Monday
+        F.date_format(d, "EEEE").alias("day_name"), F.dayofweek(d).isin(1, 7).alias("is_weekend"))
+    return with_unknown(out, "date_key")
+
+
+def dim_region(regions):
+    out = regions.select(key("region_id").alias("region_key"), "region_id", "sales_district", "sales_region")
+    return with_unknown(out, "region_key")
+
+
+def dim_store(stores, regions_dim):
+    s = lookup(stores, regions_dim, "region_id", "region_id", {"region_key": "region_key"})
+    out = s.select(key("store_id").alias("store_key"), "store_id", "region_key", "store_name", "store_type",
+                   "store_street_address", "store_city", "store_state", "store_country", "store_phone",
+                   "first_opened_date", "last_remodel_date", "total_sqft", "grocery_sqft",
+                   ratio("grocery_sqft", "total_sqft").alias("grocery_pct"))
+    return with_unknown(out, "store_key", region_key=UNKNOWN_KEY)
+
+
+def dim_product(products):
+    out = products.select(key("product_id").alias("product_key"), "product_id", "product_brand", "product_name",
+                          "product_sku", "product_category", F.col("product_retail_price").alias("retail_price"),
+                          F.col("product_cost").alias("unit_cost"), F.col("product_weight").alias("weight"),
+                          F.col("recyclable").alias("is_recyclable"), F.col("low_fat").alias("is_low_fat"))
+    return with_unknown(out, "product_key")
+
+
+def dim_promotion(promotions):
+    out = promotions.select(key("promotion_id").alias("promotion_key"), "promotion_id", "promotion_name",
+                            "promotion_type", "discount_pct", "start_date", "end_date", "product_brand", "sales_region")
+    # the UNKNOWN row must never match a sale, so it keeps NULL dates and brand
+    return with_unknown(out, "promotion_key", product_brand=None, sales_region=None)
