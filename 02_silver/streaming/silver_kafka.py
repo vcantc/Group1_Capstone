@@ -1,7 +1,7 @@
-"""Silver, part 3 (same pipeline as the batch files, but streaming tables): Kafka events online_orders and inventory_events.
+"""Silver, part 3 (same pipeline as the batch files): Kafka events online_orders and inventory_events.
 
-Per topic: Bronze stream -> duplicates removed (event_id, 1 hour watermark) -> rules -> silver table + quarantine table.
-Bronze holds the raw message text; the JSON is parsed here. A malformed message has NULL columns, _is_valid_json = false and is quarantined with its original text.
+Per topic: Bronze stream -> JSON parsed -> duplicate events removed (event_id, 1 hour watermark) -> KPI rules -> silver + quarantine.
+A malformed message has NULL columns, _is_valid_json = false and is quarantined with its original text.
 """
 import os
 import sys
@@ -14,17 +14,15 @@ try:  # lets the pipeline import rules.py from the parent folder
 except NameError:
     pass
 
-import dlt
 from pyspark.sql import functions as F
 
-from rules import bronze_name, describe, known_flag, meta, publish, spark, sql_list
+from rules import WARN, accurate, bronze_name, complete, consistent, describe, known_flag, publish, spark, sql_list, valid
 
 WATERMARK = "1 hour"        # how long event_ids are remembered for duplicate removal
 LATE_SECONDS = 15 * 60      # reached Kafka more than 15 minutes after its event time = late
 ORDER_EVENTS = ("ORDER_PLACED", "ORDER_CANCELLED")
 INVENTORY_EVENTS = ("RESTOCK", "ADJUSTMENT", "WRITE_OFF")
 PAYMENT_METHODS = ("CARD", "PAYPAL", "GIFT_CARD", "BANK_TRANSFER")
-
 
 PAYLOADS = {
     "online_orders": "event_id STRING, event_type STRING, order_id STRING, event_timestamp TIMESTAMP, customer_id INT, "
@@ -41,7 +39,7 @@ def parsed(df, dataset):
 
 
 def events(dataset):
-    """Parsed Bronze Kafka stream without duplicate events, plus the columns publish() needs (_raw_record, _source).
+    """Parsed Bronze stream without duplicate events, plus _raw_record, _source and event_date.
 
     The watermark column is event time capped at arrival time, so one event stamped in the future cannot move the
     watermark ahead. A message without event_id gets the key NOID-partition-offset so such messages are never merged."""
@@ -58,64 +56,30 @@ def events(dataset):
 
 
 # rules every topic must pass
-COMMON = {"json_valid": "_is_valid_json",
-          "event_id_present": "event_id IS NOT NULL",
-          "timestamp_valid": "event_timestamp IS NOT NULL AND event_timestamp <= current_timestamp() + INTERVAL 5 MINUTES"}
-LATE = f"event_timestamp IS NULL OR unix_timestamp(_kafka_timestamp) - unix_timestamp(event_timestamp) <= {LATE_SECONDS}"
+COMMON = (valid("json_valid", "_is_valid_json") + complete("event_id", "event_timestamp")
+          + accurate("timestamp_not_in_future", "event_timestamp <= current_timestamp() + INTERVAL 5 MINUTES")
+          + consistent("not_late", f"unix_timestamp(_kafka_timestamp) - unix_timestamp(event_timestamp) <= {LATE_SECONDS}", WARN))
 
 # ----------------------------------------------------------------------------- online orders
 ORDERS = ["event_id", "event_type", "order_id", "event_timestamp", "event_date", "customer_id", "store_id", "product_id",
           "quantity", "unit_price", "discount_amount", "order_amount", "payment_method"]
 
 
-def orders_stage():
-    s = events("online_orders")
-    s = known_flag(s, "customer_id", dlt.read("customers_changes"), "customer_id", "_customer_known")
-    s = known_flag(s, "store_id", dlt.read("stores"), "store_id", "_store_known")
-    s = known_flag(s, "product_id", dlt.read("products"), "product_id", "_product_known")
-    placed = (parsed(spark().read.table(bronze_name("online_orders")), "online_orders").where("event_type = 'ORDER_PLACED' AND order_id IS NOT NULL")
-              .select("order_id"))
-    return known_flag(s, "order_id", placed, "order_id", "_placed_seen")
+def orders():
+    # a cancellation should refer to an ORDER_PLACED event that Bronze has seen
+    placed = parsed(spark().read.table(bronze_name("online_orders")), "online_orders").where("event_type = 'ORDER_PLACED'").select("order_id")
+    return known_flag(events("online_orders"), "order_id", placed, "order_id", "_placed_seen")
 
 
-publish("online_orders", orders_stage, stream=True,
-        quarantine={**{f"ord_{k}": v for k, v in COMMON.items()},
-                    "ord_order_id_present": "order_id IS NOT NULL",
-                    "ord_event_type_known": f"event_type IN ({sql_list(ORDER_EVENTS)})",
-                    "ord_quantity_positive": "quantity > 0",
-                    "ord_customer_known": "customer_id IS NOT NULL AND _customer_known",
-                    "ord_store_known": "store_id IS NOT NULL AND _store_known",
-                    "ord_product_known": "product_id IS NOT NULL AND _product_known",
-                    "ord_payment_known": f"payment_method IN ({sql_list(PAYMENT_METHODS)})"},
-        warn={"ord_amount_consistent": "order_amount IS NULL OR unit_price IS NULL OR quantity IS NULL OR "
-                                       "abs(order_amount - (unit_price * quantity - coalesce(discount_amount, 0))) < 0.01",
-              "ord_cancel_has_order": "event_type <> 'ORDER_CANCELLED' OR _placed_seen",
-              "ord_not_late": LATE},
-        select=lambda d: d.select(*ORDERS, *meta()),
+publish("online_orders", "online_orders", orders, ORDERS,
+        COMMON + complete("order_id", "event_type", "quantity", "payment_method")
+        + valid("event_type_known", f"event_type IN ({sql_list(ORDER_EVENTS)})")
+        + accurate("quantity_positive", "quantity > 0")
+        + valid("payment_method_known", f"payment_method IN ({sql_list(PAYMENT_METHODS)})")
+        + consistent("amount_matches_lines", "abs(order_amount - (unit_price * quantity - coalesce(discount_amount, 0))) < 0.01", WARN)
+        + consistent("cancellation_has_order", "event_type <> 'ORDER_CANCELLED' OR _placed_seen", WARN),
+        refs={"customer_id": ("customers", "customer_id"), "store_id": ("stores", "store_id"),
+              "product_id": ("products", "product_id")},
         comment=describe("Validated online order events (placed and cancelled).", "one row per event_id",
                          "bronze Kafka topic online_orders",
                          "event_timestamp is event time, ingestion_ts is when Bronze loaded the message."))
-
-# ----------------------------------------------------------------------------- inventory events
-INVENTORY = ["event_id", "event_type", "event_timestamp", "event_date", "store_id", "product_id", "quantity_change", "reason_code"]
-
-
-def inventory_stage():
-    s = events("store_inventory_events")
-    s = known_flag(s, "store_id", dlt.read("stores"), "store_id", "_store_known")
-    return known_flag(s, "product_id", dlt.read("products"), "product_id", "_product_known")
-
-
-publish("inventory_events", inventory_stage, stream=True,
-        quarantine={**{f"inv_{k}": v for k, v in COMMON.items()},
-                    "inv_event_type_known": f"event_type IN ({sql_list(INVENTORY_EVENTS)})",
-                    "inv_store_known": "store_id IS NOT NULL AND _store_known",
-                    "inv_product_known": "product_id IS NOT NULL AND _product_known",
-                    "inv_quantity_not_zero": "quantity_change IS NOT NULL AND quantity_change <> 0",
-                    "inv_sign_matches_type": "event_type = 'ADJUSTMENT' OR (event_type = 'RESTOCK' AND quantity_change > 0) "
-                                             "OR (event_type = 'WRITE_OFF' AND quantity_change < 0)"},
-        warn={"inv_not_late": LATE},
-        select=lambda d: d.select(*INVENTORY, *meta()),
-        comment=describe("Validated store inventory movements (restock, adjustment, write-off).", "one row per event_id",
-                         "bronze Kafka topic store_inventory_events",
-                         "quantity_change is signed: positive adds stock, negative removes stock."))
