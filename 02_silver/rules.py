@@ -97,3 +97,54 @@ def failed(rules):
     """Array of 'kpi:name' for every rule a row fails."""
     checks = [F.when(~F.coalesce(F.expr(cond), F.lit(True)), F.lit(f"{kpi}:{name}")) for _, kpi, name, cond in rules]
     return F.filter(F.array(*checks) if checks else F.array().cast("array<string>"), lambda x: x.isNotNull())
+
+
+def publish(name, bronze, df, columns, rules, comment, refs=None, with_file=False, scd2=None):
+    """Registers streaming tables silver.<name> and quarantine.<name>.
+
+    df       function -> DataFrame from bronze_stream() with typed columns
+    columns  final business columns, names or expressions (ingestion_ts and dq_flags, plus source_file if with_file, are appended)
+    refs     {column: (silver table, key[, action])} referential-integrity checks against another Silver table
+    scd2     {"keys": [...], "sequence": column}: silver.<name> becomes an AUTO CDC SCD2 table fed by the view <name>_clean"""
+    refs = refs or {}
+    rules = list(rules) + [(r[2] if len(r) > 2 else QUARANTINE, "referential_integrity", c, f"{c} IS NULL OR _ref_{c}")
+                           for c, r in refs.items()]
+    REGISTRY[name] = {"bronze": bronze, "rules": rules}
+    q_rules = [r for r in rules if r[0] == QUARANTINE]
+    w_rules = [r for r in rules if r[0] == WARN]
+
+    def checked():
+        d = df()
+        for col, (table, key, *_) in refs.items():
+            d = known_flag(d, col, dlt.read(table), key, f"_ref_{col}")
+        return d.withColumn("_failed", failed(q_rules)).withColumn("_warned", failed(w_rules))
+
+    def clean():
+        d = checked().filter(F.size("_failed") == 0)
+        flags = F.when(F.size("_warned") > 0, F.concat_ws(",", "_warned"))
+        meta = [F.col("_ingested_at").alias("ingestion_ts"), flags.alias("dq_flags")]
+        if with_file:
+            meta.insert(0, F.col("_source").alias("source_file"))
+        return d.select(*columns, *meta)
+
+    lineage = {f"{name}_bronze_lineage": "ingestion_ts IS NOT NULL"}
+    props = {"quality": "silver"}
+    if scd2:
+        auto_cdc = getattr(dlt, "create_auto_cdc_flow", None) or dlt.apply_changes   # apply_changes is the older name
+        dlt.view(name=f"{name}_clean")(clean)
+        dlt.create_streaming_table(name=name, comment=comment, table_properties=props, expect_all_or_fail=lineage)
+        auto_cdc(target=name, source=f"{name}_clean", keys=scd2["keys"], sequence_by=F.col(scd2["sequence"]), stored_as_scd_type=2)
+    else:
+        dlt.table(name=name, comment=comment, table_properties=props)(dlt.expect_all_or_fail(lineage)(clean))
+
+    @dlt.table(name=f"quarantine.{name}", table_properties={"quality": "quarantine"},
+               comment=f"Rows rejected from silver.{name} with the failed rules and the raw record. Engineers only.")
+    def _quarantine():
+        return (checked().filter(F.size("_failed") > 0)
+                .select(F.lit(name).alias("dataset"), F.col("_failed").alias("reasons"), F.col("_raw_record").alias("raw_record"),
+                        F.col("_source").alias("source_file"), F.col("_ingested_at").alias("ingestion_ts")))
+
+
+def describe(purpose, grain, source, extra=""):
+    """Table comment: purpose, grain, source, owner and where the quality rules live."""
+    return f"Purpose: {purpose} Grain: {grain} Source: {source} Owner: Silver team. Quality: rules in this file. {extra}".strip()
