@@ -1,7 +1,7 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # 00_mongo_source_loader: source simulator (not ingestion, never scheduled)
-# MAGIC Writes the synthetic customers and products files from the `reference` container into MongoDB Atlas (database `maven_db`).
+# MAGIC Writes the synthetic customers and products files from the `reference` Volume into MongoDB Atlas (database `maven_db`).
 # MAGIC Run the stages in order `initial`, `changes_1`, `changes_2`, `defects` and run `01_mongodb_ingest` after each one, so Bronze keeps every version.
 # MAGIC Files are named `<collection>_<stage>.ndjson`. `initial` empties the collections first when `reset` is `yes`.
 
@@ -48,7 +48,7 @@ def read_documents(path):
 
 for collection, key in KEYS.items():
     path = f"{REFERENCE}/{collection}_{STAGE}.ndjson"
-    if not any(f.path == path for f in dbutils.fs.ls(REFERENCE)):
+    if not any(f.name == f"{collection}_{STAGE}.ndjson" for f in dbutils.fs.ls(REFERENCE)):
         print(f"{collection}: no file for stage {STAGE}, skipped")
         continue
     docs, before = read_documents(path), db[collection].count_documents({})
