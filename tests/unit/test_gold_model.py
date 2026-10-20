@@ -90,3 +90,44 @@ def test_lookup_joins_on_surrogate_key_and_defaults_to_unknown(spark):
     out = T.lookup(facts, dim_df, "pk", "product_key", {"name": "name", "product_key": "product_key"}).orderBy("pk").collect()
     assert out[0].name == "x" and out[1].product_key == -1
 
+
+# ----------------------------------------------------------------------------- facts
+def silver(spark):
+    s = {}
+    s["products"] = spark.createDataFrame(
+        [(100, "Alpha", "Chips", "S1", D("2.00"), D("1.00"), 1.0, True, False, "Snacks", ts("2026-10-01 00:00:00"))],
+        "product_id int, product_brand string, product_name string, product_sku string, product_retail_price decimal(10,2), "
+        "product_cost decimal(10,2), product_weight double, recyclable boolean, low_fat boolean, product_category string, "
+        "last_modified timestamp")
+    s["regions"] = spark.createDataFrame([(1, "Seattle", "North West")], "region_id int, sales_district string, sales_region string")
+    s["stores"] = spark.createDataFrame(
+        [(10, 1, "Super", "Store 10", "a", "Seattle", "WA", "USA", "1", d("1990-01-01"), d("1995-01-01"), 1000, 600)],
+        "store_id int, region_id int, store_type string, store_name string, store_street_address string, store_city string, "
+        "store_state string, store_country string, store_phone string, first_opened_date date, last_remodel_date date, "
+        "total_sqft int, grocery_sqft int")
+    s["promotions"] = spark.createDataFrame(
+        [(1, "Alpha 10", "PERCENT_OFF", D("10.00"), d("1997-01-01"), d("1997-01-31"), "Alpha", "North West")],
+        "promotion_id int, promotion_name string, promotion_type string, discount_pct decimal(5,2), start_date date, "
+        "end_date date, product_brand string, sales_region string")
+    s["customers"] = spark.createDataFrame(
+        [(1, "A1", "F", "L", "x", "Seattle", "WA", "98", "USA", d("1980-01-01"), "M", "30K", "F", 1, 0, "BA", d("1995-01-01"),
+          "Golden", "Pro", "Y", "a@b.c", "555", ts("2026-10-01 00:00:00"))],
+        "customer_id int, customer_acct_num string, first_name string, last_name string, customer_address string, "
+        "customer_city string, customer_state_province string, customer_postal_code string, customer_country string, "
+        "birthdate date, marital_status string, yearly_income string, gender string, total_children int, "
+        "num_children_at_home int, education string, acct_open_date date, member_card string, occupation string, "
+        "homeowner string, email string, phone string, last_modified timestamp")
+    return s
+
+
+def gold_dims(spark, s):
+    """Dimensions the way the pipeline builds them: AUTO CDC history (emulated: one open version per key) then scd2_dim."""
+    out = {}
+    for name, spec in T.DIMENSIONS.items():
+        src = s[{"dim_region": "regions", "dim_store": "stores", "dim_product": "products",
+                 "dim_promotion": "promotions", "dim_customer": "customers"}[name]]
+        seq = src["last_modified"] if "last_modified" in src.columns else F.lit(ts("2026-10-01 00:00:00"))
+        h = src.withColumn("__START_AT", seq).withColumn("__END_AT", F.lit(None).cast("timestamp"))
+        out[name] = T.scd2_dim(h, name.replace("dim_", "") + "_key", spec["id"], spec["columns"], **spec.get("unknown", {}))
+    return out
+
