@@ -154,3 +154,60 @@ record("B5", "rows", "online units: silver placed - cancelled = gold", "critical
 record("B5", "rows", "duplicates removed is not negative", "warn", ">= 0", removed, removed >= 0)
 
 # COMMAND ----------
+
+# MAGIC %md ## C. Measure integrity
+
+# COMMAND ----------
+
+expect_zero("C1", "measures", "net_sales = gross_sales - discount_amount",
+            "SELECT count_if(net_sales <> gross_sales - discount_amount) FROM gold.fact_sales")
+expect_zero("C2", "measures", "profit = net_sales - cost_amount",
+            "SELECT count_if(profit <> net_sales - cost_amount) FROM gold.fact_sales")
+expect_zero("C3", "measures", "unit_price > 0, unit_cost >= 0, quantity <> 0",
+            "SELECT count_if(NOT (unit_price > 0 AND unit_cost >= 0 AND quantity <> 0)) FROM gold.fact_sales")
+expect_zero("C3", "measures", "quantity sign matches sale_type",
+            "SELECT count_if((sale_type = 'ORDER_CANCELLED') <> (quantity < 0)) FROM gold.fact_sales")
+expect_zero("C4", "measures", "store discount between 0 and gross sales",
+            "SELECT count_if(NOT (discount_amount BETWEEN 0 AND gross_sales)) FROM gold.fact_sales WHERE sales_channel = 'STORE'")
+expect_equal("C5", "measures", "store gross sales recomputed from Silver",
+             f"SELECT sum(t.quantity * p.product_retail_price) FROM silver.transactions t JOIN pv p ON p.product_id = t.product_id AND {ASOF('p', 't.transaction_date')}",
+             "SELECT sum(gross_sales) FROM gold.fact_sales WHERE sales_channel = 'STORE'", tolerance=0.01)
+# Lines flagged ord_amount_consistent in Silver were sent with a wrong order_amount; Gold rebuilds net from price,
+# quantity and discount, so those rows differ on purpose and are reported as a warning instead.
+ONLINE_DIFF = ("FROM gold.fact_sales f JOIN silver.online_orders o USING (event_id) WHERE f.sales_channel = 'ONLINE' "
+               "AND abs(f.net_sales - CASE WHEN o.event_type = 'ORDER_CANCELLED' THEN -o.order_amount ELSE o.order_amount END) > 0.01")
+expect_zero("C6", "measures", "online net_sales = signed order_amount",
+            f"SELECT count(*) {ONLINE_DIFF} AND coalesce(o.dq_flags, '') NOT LIKE '%ord_amount_consistent%'")
+expect_zero("C6", "measures", "online lines with a wrong order_amount in the source", f"SELECT count(*) {ONLINE_DIFF}", "warn")
+expect_zero("C7", "measures", "row margin outside -100% to 100%",
+            "SELECT count_if(net_sales <> 0 AND abs(profit / net_sales) > 1) FROM gold.fact_sales", "warn")
+
+# COMMAND ----------
+
+# MAGIC %md ## D. Aggregate tie-out
+
+# COMMAND ----------
+
+AGG_MEASURES = {"agg_sales_monthly_region": ["quantity", "gross_sales", "discount_amount", "net_sales", "cost_amount", "profit"],
+                "agg_sales_monthly_category": ["quantity", "gross_sales", "discount_amount", "net_sales", "cost_amount", "profit"],
+                "agg_sales_daily_store": ["quantity", "net_sales", "profit"],
+                "agg_product_sales": ["quantity", "net_sales", "profit"],
+                "agg_store_sales": ["quantity", "net_sales", "profit"]}
+for agg, measures in AGG_MEASURES.items():
+    for m in measures:
+        expect_equal("D1", "aggregates", f"{agg}.{m} = fact_sales", f"SELECT sum({m}) FROM gold.fact_sales",
+                     f"SELECT sum({m}) FROM gold.{agg}", tolerance=0.01)
+expect_equal("D2", "aggregates", "agg_returns_monthly.return_qty = fact_returns",
+             "SELECT sum(quantity) FROM gold.fact_returns", "SELECT sum(return_qty) FROM gold.agg_returns_monthly")
+expect_equal("D2", "aggregates", "agg_returns_monthly.sold_qty = fact_sales",
+             "SELECT sum(quantity) FROM gold.fact_sales", "SELECT sum(sold_qty) FROM gold.agg_returns_monthly")
+expect_zero("D2", "aggregates", "return_rate_pct between 0 and 1",
+            "SELECT count_if(NOT (return_rate_pct BETWEEN 0 AND 1)) FROM gold.agg_returns_monthly")
+expect_equal("D3", "aggregates", "orders_placed over all minutes = distinct placed orders",
+             "SELECT count(DISTINCT order_id) FROM gold.fact_online_orders WHERE event_type = 'ORDER_PLACED'",
+             "SELECT sum(orders_placed) FROM gold.agg_orders_per_minute")
+expect_equal("D4", "aggregates", "lifetime_net_sales = customer-attributed net_sales",
+             "SELECT sum(net_sales) FROM gold.fact_sales WHERE customer_key <> -1",
+             "SELECT sum(lifetime_net_sales) FROM gold.agg_customer_summary", tolerance=0.01)
+
+# COMMAND ----------
