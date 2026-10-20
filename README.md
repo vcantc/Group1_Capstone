@@ -110,7 +110,7 @@ What the data contains:
 
 ## Run order
 
-1. **Setup:** run `00_setup/01_create_schemas`.
+1. **Setup:** run `00_setup/01_create_schemas`, then upload `master_ids.json` and the Mongo `.ndjson` files to `/Volumes/<catalog>/bronze/reference/`.
 2. **CSV:** upload the batch files to `landing/<dataset>/`, then run `01_bronze/csv_adls/01_csv_autoloader_ingest`.
 3. **MongoDB:** for each stage, in the order `initial`, `changes_1`, `changes_2`, `defects`:
    1. Run `01_bronze/mongodb/00_mongo_source_loader` with that `stage`.
