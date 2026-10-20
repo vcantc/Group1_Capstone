@@ -59,3 +59,19 @@ def agg_product_sales():
 def agg_store_sales():
     return T.agg_ranked(dlt.read("sales_sliced"), "store_key", extra=("sales_region",))
 
+
+# ----------------------------------------------------------------------------- returns
+@dlt.table(name="agg_returns_monthly", table_properties=GOLD_PROPS,
+           comment=describe("Return rate and return value against sales.", "year_month, sales_region, product_category",
+                            "gold.fact_returns, gold.fact_sales",
+                            extra="return_rate_pct = return_qty / sold_qty; return_value_pct = return_value / net_sales."))
+def agg_returns_monthly():
+    return T.agg_returns_monthly(dlt.read("fact_returns"), dlt.read("sales_sliced"), dlt.read("dim_date"),
+                                 dlt.read("dim_product"), dlt.read("dim_region"))
+
+
+@dlt.table(name="agg_returns_by_reason", table_properties=GOLD_PROPS,
+           comment=describe("Returns by reason and category.", "year_month, return_reason, product_category", "gold.fact_returns"))
+def agg_returns_by_reason():
+    return T.agg_returns_by_reason(dlt.read("fact_returns"), dlt.read("dim_date"), dlt.read("dim_product"), dlt.read("dim_region"))
+
