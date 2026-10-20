@@ -41,6 +41,7 @@ tests/unit/                       pytest unit tests (Silver rules, Gold model), 
 tests/run_real.py                 end-to-end test on the open-source pipeline engine (see Testing)
 .github/workflows/ci.yml          unit tests on every pull request
 requirements-dev.txt              pytest and pyspark for the unit tests
+```
 
 The notebooks are Databricks source files (`.py` with `# Databricks notebook source`), so they open as notebooks in a Databricks Git folder.
 
