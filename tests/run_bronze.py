@@ -303,3 +303,41 @@ try:
     expect(False, "initial without reset on a filled collection should refuse")
 except RuntimeError:
     pass
+
+# ---------------------------------------------------------------- 4. Kafka (two runs on growing data, then a rerun)
+print("== kafka")
+msgs, _ = bronze_build.kafka_messages(SYN, GEN, 6000)
+KAFKA_NB = f"{BRONZE_DIR}/kafka/02_kafka_bronze_ingest.py"
+offsets = {}
+
+
+def publish(batch):
+    from pyspark.sql import Row
+    rows = {}
+    for t, v, d, at in batch:
+        off = offsets.get(t, 0)
+        offsets[t] = off + 1
+        rows.setdefault(t, []).append((None, v.encode(), t, 0, off, at))
+    for t, r in rows.items():
+        spark.createDataFrame(r, "key binary, value binary, topic string, partition int, offset long, timestamp timestamp") \
+            .coalesce(1).write.mode("append").parquet(f"{WORK}/kafka_source/{t}")
+
+
+half = len(msgs) // 2
+os.makedirs(f"{WORK}/kafka_source/online_orders")
+os.makedirs(f"{WORK}/kafka_source/store_inventory_events")
+publish(msgs[:half])
+run_notebook(KAFKA_NB, P)
+k1 = (count("online_orders"), count("store_inventory_events"))
+publish(msgs[half:])
+run_notebook(KAFKA_NB, P)
+k2 = (count("online_orders"), count("store_inventory_events"))
+run_notebook(KAFKA_NB, P)
+k3 = (count("online_orders"), count("store_inventory_events"))
+sent = (sum(1 for m in msgs if m[0] == "online_orders"), sum(1 for m in msgs if m[0] == "store_inventory_events"))
+print("  after run 1, 2, 3 and sent:", k1, k2, k3, sent)
+expect(k2 == sent and k3 == k2 and 0 < k1[0] < k2[0], f"kafka counts {k1} {k2} {k3} vs sent {sent}")
+bronze_orders = spark.table("spark_catalog.bronze.bronze_online_orders")
+expect(set(bronze_orders.columns) == {"_raw_payload", "_kafka_key", "_kafka_topic", "_kafka_partition", "_kafka_offset",
+                                      "_kafka_timestamp", "_ingested_at", "_source_system", "_batch_id"}, f"kafka bronze columns {bronze_orders.columns}")
+expect(bronze_orders.where("try_parse_json(_raw_payload) IS NULL").count() > 0, "malformed message was not kept")
