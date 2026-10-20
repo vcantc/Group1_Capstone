@@ -286,3 +286,20 @@ expect(round2["transactions"] > round1["transactions"], "new-column files were n
 cols = spark.table("spark_catalog.bronze.bronze_transactions").columns
 expect({"qty", "channel", "_rescued_data", "_ingested_at", "_source_file", "_source_system", "_batch_id"} <= set(cols), f"transactions columns {cols}")
 expect(spark.table("spark_catalog.bronze.bronze_transactions").where("_source_file NOT LIKE '%.csv'").count() == 0, "bad _source_file")
+
+# ---------------------------------------------------------------- 3. Mongo (every stage, ingest after each)
+print("== mongodb")
+LOADER, INGEST = f"{BRONZE_DIR}/mongodb/00_mongo_source_loader.py", f"{BRONZE_DIR}/mongodb/01_mongodb_ingest.py"
+for stage in ("initial", "changes_1", "changes_2", "defects"):
+    run_notebook(LOADER, {**P, "stage": stage, "reset": "yes" if stage == "initial" else "no"})
+    run_notebook(INGEST, P)
+expect("mongodb+srv://user:p%40ss%2Fword@" in pymongo.last_mongo_uri, f"uri {pymongo.last_mongo_uri}")   # null byte stripped, password quoted
+before = (count("customers"), count("products"))
+run_notebook(INGEST, P)
+expect((count("customers"), count("products")) == before, "Mongo rerun added rows")
+print("  customers, products:", before)
+try:
+    run_notebook(LOADER, {**P, "stage": "initial", "reset": "no"})
+    expect(False, "initial without reset on a filled collection should refuse")
+except RuntimeError:
+    pass
