@@ -244,3 +244,129 @@ def fact_inventory_events(events, products, stores):
     return e.select(key("event_id").alias("inventory_event_key"), "event_id", F.col("event_timestamp").alias("event_ts"),
                     date_key("event_date").alias("date_key"), "store_key", "product_key", "event_type",
                     "quantity_change", "reason_code")
+
+# ----------------------------------------------------------------------------- business tables
+MONEY_MEASURES = ["gross_sales", "discount_amount", "net_sales", "cost_amount", "profit"]
+
+
+def _label(c):
+    """A slice column for group-bys: NULL becomes 'UNKNOWN' so outer joins between slices line up."""
+    return F.coalesce(F.col(c), F.lit("UNKNOWN"))
+
+
+def with_slices(df, dates_dim, products_dim, regions_dim):
+    """Adds year, year_month, _month (first day), sale_date, product_category and sales_region from the dimensions."""
+    d = lookup(df, dates_dim, "date_key", "date_key", {"year": "year", "year_month": "year_month", "date": "sale_date"})
+    d = lookup(d, products_dim, "product_key", "product_key", {"product_category": "product_category"})
+    d = lookup(d, regions_dim, "region_key", "region_key", {"sales_region": "sales_region"})
+    return (d.withColumn("year_month", _label("year_month")).withColumn("product_category", _label("product_category"))
+             .withColumn("sales_region", _label("sales_region")).withColumn("_month", F.trunc("sale_date", "month")))
+
+
+def _sales_measures():
+    return [F.sum("quantity").alias("quantity"), *[money(F.sum(c)).alias(c) for c in MONEY_MEASURES]]
+
+
+def agg_sales_monthly(sliced, slice_col):
+    """year_month x slice_col x sales_channel: measures, margin_pct and growth_pct (net_sales vs the previous month of
+    the same slice and channel; NULL when that month has no sales)."""
+    keys = ["year_month", slice_col, "sales_channel"]
+    a = sliced.groupBy(*keys).agg(*_sales_measures(), F.min("_month").alias("_month"))
+    prev = a.select(F.col(slice_col).alias("_pv_slice"), F.col("sales_channel").alias("_pv_channel"),
+                    F.add_months("_month", 1).alias("_pv_next"), F.col("net_sales").alias("_pv_net"))
+    same = ((F.col(slice_col) == F.col("_pv_slice")) & (F.col("sales_channel") == F.col("_pv_channel"))
+            & (F.col("_month") == F.col("_pv_next")))
+    a = a.join(prev, same, "left")
+    return a.select(*keys, "quantity", *MONEY_MEASURES, ratio("profit", "net_sales").alias("margin_pct"),
+                    ratio(F.col("net_sales") - F.col("_pv_net"), F.col("_pv_net")).alias("growth_pct"))
+
+
+def agg_sales_daily_store(sliced):
+    # sales_region is carried (one per store) so the regional row filter can apply
+    return sliced.groupBy("date_key", "store_key", "sales_region").agg(
+        F.sum("quantity").alias("quantity"), money(F.sum("net_sales")).alias("net_sales"), money(F.sum("profit")).alias("profit"))
+
+
+def agg_ranked(sliced, key_col, extra=()):
+    """key_col x year with rank_in_year by net_sales (1 = highest)."""
+    a = sliced.groupBy(key_col, "year", *extra).agg(
+        F.sum("quantity").alias("quantity"), money(F.sum("net_sales")).alias("net_sales"), money(F.sum("profit")).alias("profit"))
+    return a.withColumn("rank_in_year", F.rank().over(Window.partitionBy("year").orderBy(F.col("net_sales").desc())))
+
+
+def agg_returns_monthly(returns, sliced_sales, dates_dim, products_dim, regions_dim):
+    """Returns against sold units and net sales of the same month, region and category."""
+    keys = ["year_month", "sales_region", "product_category"]
+    r = with_slices(returns, dates_dim, products_dim, regions_dim).groupBy(*keys).agg(
+        F.sum("quantity").alias("return_qty"), money(F.sum("return_value")).alias("return_value"))
+    s = sliced_sales.groupBy(*keys).agg(F.sum("quantity").alias("sold_qty"), money(F.sum("net_sales")).alias("_net"))
+    a = r.join(s, keys, "full").fillna(0, subset=["return_qty", "return_value", "sold_qty"])
+    return a.select(*keys, "return_qty", "return_value", "sold_qty",
+                    ratio("return_qty", "sold_qty").alias("return_rate_pct"),
+                    ratio("return_value", "_net").alias("return_value_pct"))
+
+
+def agg_returns_by_reason(returns, dates_dim, products_dim, regions_dim):
+    r = with_slices(returns, dates_dim, products_dim, regions_dim)
+    return r.groupBy("year_month", "return_reason", "product_category").agg(
+        F.sum("quantity").alias("return_qty"), money(F.sum("return_value")).alias("return_value"))
+
+
+def customer_stats(sales, customers_dim):
+    """One row per current customer with lifetime sales over all their versions and the basket count.
+
+    A basket is a (customer, day) for store rows (no receipt id in the source) and an order_id for online rows.
+    Cancellations reduce net sales but are not purchases. Rows with the UNKNOWN customer are not attributed."""
+    ids = customers_dim.where(F.col("customer_id").isNotNull()).select("customer_key", "customer_id")
+    s = sales.join(F.broadcast(ids), "customer_key")
+    bought = F.col("sale_type") != "ORDER_CANCELLED"
+    basket = (F.when(F.col("sales_channel") == "STORE", F.concat(F.lit("S-"), F.col("date_key").cast("string")))
+               .otherwise(F.concat(F.lit("O-"), F.col("order_id"))))
+    day = F.to_date("sale_ts")
+    per = s.groupBy("customer_id").agg(
+        money(F.sum("net_sales")).alias("lifetime_net_sales"), F.countDistinct(F.when(bought, basket)).alias("baskets"),
+        F.countDistinct(F.when(bought, day)).alias("purchase_days"),
+        F.min(F.when(bought, day)).alias("first_purchase_date"), F.max(F.when(bought, day)).alias("last_purchase_date"))
+    current = customers_dim.where("is_current").select("customer_id", "member_card")
+    out = current.join(per, "customer_id", "left")
+    return (out.withColumn("lifetime_net_sales", F.coalesce(F.col("lifetime_net_sales"), F.lit(0).cast("decimal(18,2)")))
+               .withColumn("baskets", F.coalesce(F.col("baskets"), F.lit(0)))
+               .withColumn("purchase_days", F.coalesce(F.col("purchase_days"), F.lit(0))))
+
+
+def agg_customer_summary(stats):
+    return stats.select("customer_id", "member_card", "first_purchase_date", "last_purchase_date", "purchase_days",
+                        "lifetime_net_sales",
+                        money(F.when(F.col("baskets") > 0, F.col("lifetime_net_sales") / F.col("baskets"))).alias("avg_basket_value"),
+                        (F.col("purchase_days") > 1).alias("is_repeat_customer"))
+
+
+def agg_loyalty_mix(stats):
+    a = stats.groupBy(_label("member_card").alias("member_card")).agg(
+        F.count("*").alias("customers"), money(F.sum("lifetime_net_sales")).alias("net_sales"),
+        F.sum("baskets").alias("_baskets"))
+    return a.select("member_card", "customers", "net_sales",
+                    money(F.when(F.col("_baskets") > 0, F.col("net_sales") / F.col("_baskets"))).alias("avg_basket_value"))
+
+
+def _minute_revenue():
+    placed, cancelled = F.col("event_type") == "ORDER_PLACED", F.col("event_type") == "ORDER_CANCELLED"
+    return money(F.sum(F.when(placed, F.col("order_amount")).when(cancelled, -F.col("order_amount"))))
+
+
+def agg_orders_per_minute(orders_fact):
+    placed, cancelled = F.col("event_type") == "ORDER_PLACED", F.col("event_type") == "ORDER_CANCELLED"
+    return orders_fact.groupBy("event_minute").agg(
+        F.countDistinct(F.when(placed, F.col("order_id"))).alias("orders_placed"),
+        F.count(F.when(placed, F.lit(1))).alias("order_lines"),
+        F.countDistinct(F.when(cancelled, F.col("order_id"))).alias("orders_cancelled"),
+        _minute_revenue().alias("revenue"),
+        F.countDistinct(F.when(F.col("customer_key") != UNKNOWN_KEY, F.col("customer_key"))).alias("active_customers"),
+        F.max("event_ts").alias("latest_event_ts"))
+
+
+def agg_payment_mix_minute(orders_fact):
+    placed = F.col("event_type") == "ORDER_PLACED"
+    return orders_fact.groupBy("event_minute", "payment_method").agg(
+        F.countDistinct(F.when(placed, F.col("order_id"))).alias("orders"), _minute_revenue().alias("revenue"))
+
