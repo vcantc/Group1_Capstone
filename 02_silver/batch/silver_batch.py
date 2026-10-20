@@ -46,3 +46,41 @@ publish("stores", "stores", lambda: typed(bronze_stream("stores", list(STORES)),
         refs={"region_id": ("regions", "region_id")},
         scd2={"keys": ["store_id"], "sequence": "ingestion_ts"},
         comment=describe("Store master data (SCD2).", "one row per store_id and version", "bronze stores CSV"))
+
+# ----------------------------------------------------------------------------- promotions
+PROMOTIONS = {"promotion_id": "int", "promotion_name": "text", "promotion_type": "text", "discount_pct": "decimal(5,2)",
+              "start_date": "date", "end_date": "date", "product_brand": "text", "sales_region": "text"}   # sales_region NULL = all
+publish("promotions", "promotions", lambda: typed(bronze_stream("promotions", list(PROMOTIONS)), PROMOTIONS), list(PROMOTIONS),
+        complete("promotion_id", "start_date", "end_date", "discount_pct")
+        + consistent("end_not_before_start", "end_date >= start_date")
+        + accurate("discount_between_0_and_100", "discount_pct > 0 AND discount_pct <= 100"),
+        refs={"product_brand": ("products", "product_brand", WARN)},
+        scd2={"keys": ["promotion_id"], "sequence": "ingestion_ts"},
+        comment=describe("Promotions by brand, region and date range (SCD2).", "one row per promotion_id and version", "bronze promotions CSV"))
+
+# ----------------------------------------------------------------------------- transactions
+TXN = {"transaction_date": "date", "stock_date": "date", "product_id": "int", "customer_id": "int", "store_id": "int", "quantity": "int"}
+
+
+def transactions():
+    # qty = the renamed quantity column of the bad-schema file; channel = the column that appears from Sept 1998
+    s = typed(bronze_stream("transactions", list(TXN), optional=("qty", "channel"), key=list(TXN)), TXN)
+    return (s.withColumn("checkout_type", F.upper(F.col("_raw_channel")))
+             .withColumn("_renamed_column_seen", F.col("_raw_quantity").isNull() & F.col("_raw_qty").isNotNull())
+             .withColumn("txn_id", F.sha2(F.concat_ws("|", *[F.coalesce(F.col(f"_raw_{c}"), F.lit("")) for c in TXN]), 256)))
+
+
+publish("transactions", "transactions", transactions, ["txn_id", *TXN, "checkout_type"],
+        complete("transaction_date", "product_id", "customer_id", "store_id")
+        + accurate("date_not_in_future", "transaction_date <= current_date()")
+        + complete("quantity") + accurate("quantity_positive", "quantity > 0")
+        + valid("schema_as_expected", "NOT _renamed_column_seen")        # file whose quantity column was renamed to qty
+        + valid("no_rescued_data", "_rescued_data IS NULL")              # Auto Loader could not fit a value to the schema
+        + valid("checkout_type_known", "checkout_type IN ('STORE','SELF_CHECKOUT')", WARN)
+        + accurate("quantity_plausible", "quantity <= 100", WARN)
+        + consistent("stock_not_after_sale", "stock_date <= transaction_date", WARN),
+        refs={"product_id": ("products", "product_id"), "store_id": ("stores", "store_id"),
+              "customer_id": ("customers", "customer_id")},
+        with_file=True,
+        comment=describe("Historical in-store sales lines.", "one row per store sales line (txn_id)",
+                         "bronze transactions CSV (ADLS)", "Online orders are in silver.online_orders."))
