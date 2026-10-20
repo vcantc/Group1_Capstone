@@ -255,3 +255,18 @@ A star schema built by two Lakeflow Declarative Pipelines. Gold reads only `silv
 - **Masks:** `gold.mask_pii` shows PII in clear only to data engineers and admins; `gold.mask_financial` hides cost, profit and margin from analysts.
 - **Tags:** `classification` takes `PII`, `FINANCIAL`, `INTERNAL` or `PUBLIC`.
 - **Grants:** readers get `SELECT` on the views only.
+
+## Testing
+
+| Level | What | How to run |
+|---|---|---|
+| Unit | Silver typing, rule builders and referential flag; Gold SCD2, as-of joins, promotions, measures, aggregates (25 tests on hand-made data) | `pip install -r requirements-dev.txt` then `python -m pytest tests/unit` (Java 17) |
+| End to end | Bronze build, Silver and Gold on the open-source Spark Declarative Pipelines engine, with the answer-key comparison and Gold integrity checks | `tests/run_real.py` (needs a Spark Connect server; not part of the deployment) |
+| Data | `02_gold_tests` notebook: keys, SCD2 integrity, row counts, unit bridge, measure identities, aggregate tie-out, and five warn-level cross-row checks for the rules not in Silver (return before first sale, returns above units sold, return with no sale, overlapping promotions, shared SKU). Results in `logging.gold_test_results` | last task of the job |
+| Security | `persona_tests.sql`, one run per persona | manual evidence |
+
+The end-to-end run emulates AUTO CDC (not in the open-source engine) with a window function; the Unity Catalog parts (masks, row filters, grants) can only be proven in the workspace.
+
+## CI/CD
+
+`.github/workflows/ci.yml` runs the unit tests on every pull request to `dev` or `main`. A commented `deploy-dev` job shows the Declarative Automation Bundle deploy; it needs `DATABRICKS_HOST` and `DATABRICKS_TOKEN` as GitHub secrets and a `databricks.yml`.
