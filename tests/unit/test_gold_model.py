@@ -72,3 +72,21 @@ def test_scd2_ignores_rows_without_business_key(spark):
     out = dim(spark, [(None, "X", ts("2026-10-01 00:00:00"), None)])
     assert out.count() == 1                                              # only UNKNOWN
 
+
+# ----------------------------------------------------------------------------- as_of and lookup
+def test_as_of_picks_the_version_valid_on_the_date(spark):
+    customers = dim(spark, [(1, "Seattle", ts("2026-10-01 00:00:00"), ts("2026-10-08 00:00:00")),
+                            (1, "Portland", ts("2026-10-08 00:00:00"), None)], "customer_key")
+    facts = spark.createDataFrame([(1, d("2026-10-07")), (1, d("2026-10-08")), (1, d("1990-01-01")), (9, d("2026-10-08"))],
+                                  "id int, day date")
+    out = T.as_of(facts, customers, "id", "day", {"customer_key": "customer_key", "city": "city"}).orderBy("id", "day").collect()
+    assert [(r.id, r.city) for r in out] == [(1, "Seattle"), (1, "Seattle"), (1, "Portland"), (9, None)]
+    assert out[-1].customer_key == -1                                    # no version: UNKNOWN key
+
+
+def test_lookup_joins_on_surrogate_key_and_defaults_to_unknown(spark):
+    dim_df = spark.createDataFrame([(10, "x")], "product_key long, name string")
+    facts = spark.createDataFrame([(10,), (11,)], "pk long")
+    out = T.lookup(facts, dim_df, "pk", "product_key", {"name": "name", "product_key": "product_key"}).orderBy("pk").collect()
+    assert out[0].name == "x" and out[1].product_key == -1
+
