@@ -67,3 +67,32 @@ else:
         df.write.mode("overwrite").parquet(f"{STREAM_ROOT}/bronze_{ds}")
     for ds in list(batch) + list(kb):
         print(f"  bronze_{ds}: {spark.table('spark_catalog.bronze.bronze_' + ds).count()} rows")
+
+# ---------------------------------------------------------------- 2. deployment layout (the files you deliver)
+SILVER_TABLES = ("transactions", "returns", "calendar", "stores", "regions", "promotions", "customers", "products",
+                 "online_orders", "inventory_events")
+DEPLOY = f"{WORK}/02_silver"
+shutil.copytree(SILVER, DEPLOY, ignore=shutil.ignore_patterns("__pycache__"))
+
+
+def pipeline(name, root, database, files, stream_tables, **more_env):
+    """Runs one pipeline with spark-pipelines. `files` are listed one by one: the open-source engine runs a query when
+    it is defined, so a file that reads another file's tables must come after it (Databricks resolves this itself)."""
+    libs = "".join(f"  - glob:\n      include: {root}/{f}\n" for f in files)
+    p = f"{WORK}/{name}.yml"
+    open(p, "w").write(f"name: {name}\ncatalog: spark_catalog\ndatabase: {database}\nstorage: file://{WORK}/storage_{name}\n"
+                       f"configuration:\n  source_catalog: spark_catalog\nlibraries:\n{libs}")
+    env = dict(os.environ, SPARK_REMOTE=REMOTE, PYTHONPATH=f"{HERE}/real:{WORK}/{root}", SILVER_TEST_STREAM_ROOT=STREAM_ROOT,
+               STREAM_TABLES=",".join(stream_tables), ALLOW_ANALYSIS_IN_QUERY="1", **more_env)
+    r = subprocess.run([sys.executable, "-m", "pyspark.pipelines.cli", "run", "--spec", p], env=env, capture_output=True, text=True, cwd=WORK)
+    out = r.stdout + r.stderr
+    open(f"{WORK}/{name}.log", "w").write(out)
+    tail = [l for l in out.splitlines() if not l.startswith(("WARNING", "Using Spark", "26/", "To adjust")) and "JAVA_TOOL" not in l]
+    print(f"\n== pipeline {name}: exit code {r.returncode}")
+    print("\n".join(tail[-12:]))
+    expect(r.returncode == 0, f"pipeline {name} failed (log: {WORK}/{name}.log)")
+    return r.returncode == 0
+
+
+ok = pipeline("silver", "02_silver", "silver", ["batch/silver_mongo.py", "batch/silver_batch.py", "streaming/silver_kafka.py",
+                                                  "quality/dq_metrics.py"], SILVER_TABLES, INLINE_READS="1")   # Mongo first: later files read its tables
