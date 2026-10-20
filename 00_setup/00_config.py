@@ -3,6 +3,7 @@
 # MAGIC # 00_config: shared Bronze settings
 # MAGIC Loaded by every notebook with `%run`. Defines names, reads secrets from the Key Vault backed scope and points Spark at ADLS. Creates nothing.
 # MAGIC Job parameters: `catalog`, `secret_scope`, `storage_account`, `landing_container`.
+# MAGIC Reference files (`master_ids.json`, Mongo `.ndjson`) live in the managed Volume `bronze.reference`; checkpoints in `bronze.checkpoints`.
 
 # COMMAND ----------
 
