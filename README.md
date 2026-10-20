@@ -270,3 +270,19 @@ The end-to-end run emulates AUTO CDC (not in the open-source engine) with a wind
 ## CI/CD
 
 `.github/workflows/ci.yml` runs the unit tests on every pull request to `dev` or `main`. A commented `deploy-dev` job shows the Declarative Automation Bundle deploy; it needs `DATABRICKS_HOST` and `DATABRICKS_TOKEN` as GitHub secrets and a `databricks.yml`.
+
+## Known limitations
+
+1. Day-grain SCD2: two versions on the same day collapse to the later one.
+2. A store basket is a customer and day, because store transactions have no receipt id.
+3. The first version of every key is valid from 1900-01-01.
+4. A streaming Gold fact keeps the dimension version it joined at the time; a late dimension change is not restated.
+5. Customer-attributed sales exclude rows with an unknown customer.
+6. Rules that compare rows or tables (return before sale, return larger than sold, overlapping promotions, duplicate SKU) are not in Silver; they are reported as warnings by `02_gold_tests` (section E).
+7. Exact-duplicate removal keeps state per distinct record (fine at this scale; Kafka uses a watermark).
+
+## Contributing
+
+- Branch from `dev` (`feature/<topic>`) and open a pull request into `dev`; CI must pass.
+- Keep notebooks as `.py` Databricks source files. Do not add an `.ipynb` with the same name as an existing notebook.
+- Never commit secrets or connection strings.
