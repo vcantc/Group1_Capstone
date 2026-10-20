@@ -223,3 +223,35 @@ Compare what Silver rejected or flagged with the planted defects:
 - **Kafka:** `logging.kafka_answer_key`
 
 Rejected rows are in `quarantine.<table>` (`reasons`), warnings in `silver.<table>.dq_flags`, counts per rule in `logging.dq_metrics`.
+
+## Gold
+
+A star schema built by two Lakeflow Declarative Pipelines. Gold reads only `silver.*`. Every transformation lives in `03_gold/model.py`, so the pipelines and the unit tests run the same code. Every Gold table is a materialized view except `fact_online_orders` and `fact_inventory_events`, which are streaming tables fed by Kafka.
+
+### Pipeline settings
+
+| Setting | `gold_batch` | `gold_realtime` |
+|---|---|---|
+| Root folder | `03_gold` | `03_gold` |
+| Source folder | `batch/` | `realtime/` |
+| Default catalog / schema | your catalog / `gold` | your catalog / `gold` |
+| Configuration | `source_catalog` (required) | `source_catalog` (required) |
+| Trigger | after the Silver pipeline | every few minutes, or continuous for the demo |
+
+### Model
+
+- **Keys:** every surrogate key is `xxhash64` of the business key (dimensions: key plus version start), so a rebuild gives the same keys. Every dimension has an `UNKNOWN` row with key `-1`.
+- **SCD Type 2 on customer, product, store, region and promotion.** The history is built in Silver (AUTO CDC). Each `dim_<name>` is a materialized view over that Silver table that adds the surrogate key, `effective_from`, `effective_to` (end exclusive), `is_current` and the UNKNOWN row. Late or out-of-order changes are placed by the Silver sequence column.
+- **`dim_date`** is a plain materialized view over `silver.calendar`.
+- **Facts report against the right history.** A fact joins each dimension version valid on its event date (`as_of`). A key's first version is valid from `1900-01-01` (initial-load convention), so facts older than the first recorded change use it. A store's region is the one valid on the same date.
+- **`fact_sales`:** one row per product line sold, from a store receipt or an online order event. Price and cost are the product version valid on the sale date. A store line gets the matching promotion with the highest `discount_pct` (brand, date range, region or all regions). An `ORDER_CANCELLED` line has a negative quantity, so it reduces every total.
+- **Other facts:** `fact_returns` (materialized view); `fact_online_orders` and `fact_inventory_events` (streaming tables in `gold_realtime`, joined to the dimensions as of each event date).
+- **Business tables:** the `agg_*` materialized views (revenue by region, profit by category, returns % by month, customers, real-time minute tables) and `metric_definitions`, one definition per KPI. Ratios are fractions (0.25 = 25%).
+
+### Governance
+
+`01_gold_governance` applies the policies through secure views `gold.v_*`, because the pipelines own the Gold tables.
+- **Row filter:** `gold.region_filter`, driven by `gold.region_access`. The groups `data_engineers`, `executives`, `admins` and `analysts` map to `ALL`. Add a regional manager with the notebook parameters.
+- **Masks:** `gold.mask_pii` shows PII in clear only to data engineers and admins; `gold.mask_financial` hides cost, profit and margin from analysts.
+- **Tags:** `classification` takes `PII`, `FINANCIAL`, `INTERNAL` or `PUBLIC`.
+- **Grants:** readers get `SELECT` on the views only.
