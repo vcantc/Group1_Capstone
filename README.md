@@ -124,3 +124,32 @@ What the data contains:
 7. **Governance and tests:** run `03_gold/01_gold_governance`, then `03_gold/02_gold_tests`.
 
 Each ingestion notebook is idempotent: a rerun adds 0 rows.
+
+## Bronze
+
+All Bronze tables are append only. Values are kept as strings, and the raw data is never cleaned here.
+
+| Source | Table | How it loads | Metadata columns |
+|---|---|---|---|
+| CSV (ADLS) | `bronze_transactions`, `bronze_returns`, `bronze_calendar`, `bronze_stores`, `bronze_regions`, `bronze_promotions` | Auto Loader, `availableNow` | `_ingested_at`, `_source_file`, `_source_system`, `_batch_id`, `_rescued_data` |
+| MongoDB | `bronze_customers`, `bronze_products` | full read, append of new versions only | `_ingested_at`, `_source_system`, `_batch_id` |
+| Kafka | `bronze_online_orders`, `bronze_store_inventory_events` | Structured Streaming, `availableNow` | `_raw_payload`, `_kafka_key`, `_kafka_topic`, `_kafka_partition`, `_kafka_offset`, `_kafka_timestamp`, `_ingested_at`, `_source_system`, `_batch_id` |
+
+**CSV ingest:**
+- The Auto Loader checkpoint remembers which files are already loaded. All checkpoints (CSV and Kafka) live in the managed Volume `bronze.checkpoints` (`/Volumes/<catalog>/bronze/checkpoints`), created by `01_create_schemas`.
+- New columns are added to the table (`addNewColumns`). A new column stops the stream once on purpose, and the notebook retries up to 5 times.
+- Values that do not fit the schema go to `_rescued_data`.
+
+**MongoDB ingest:**
+- Each document version is identified by a SHA-256 hash of its business fields. Only unseen versions are appended, so old versions stay (the input for SCD2 in Silver).
+
+**Kafka ingest:**
+- Messages are stored exactly as they arrived. Malformed JSON is kept, not dropped.
+- `failOnDataLoss` is on, so expired offsets fail the run instead of being skipped silently.
+- Stream health of each run (throughput, lag, last event time, seconds since it, quarantined events) goes to `logging.kafka_health`.
+
+**Logging:** every run writes one row per dataset to `logging.bronze_ingestion_log`, with rows before, after and added, the status and any error message.
+
+**Event generator:**
+- The generator plants defects at the Data Dictionary rates: malformed JSON, missing IDs, bad quantities, unknown foreign keys, amount mismatches, unknown payment methods and event types, bad or late timestamps, orphan cancellations, out-of-order events and 2% duplicates.
+- The label of each message is written only to `logging.kafka_answer_key`; it is never sent to Kafka.
