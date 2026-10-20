@@ -87,3 +87,40 @@ Created by `01_create_schemas`:
 | `gold` | business-ready facts, dimensions and KPIs |
 | `quarantine` | rows rejected by Silver rules, one table per Silver table (engineers only) |
 | `logging` | `bronze_ingestion_log`, `kafka_health`, `kafka_answer_key`, `dq_metrics`, `gold_test_results` |
+
+## Synthetic data
+
+`maven_market_synthetic_data.zip` contains `synth_out/`, built from the original Maven Market CSVs with seed 42:
+
+| Folder | Contents | Upload to |
+|---|---|---|
+| `batch/transactions`, `batch/returns` | 24 monthly files, 1997-01 to 1998-12 | `landing/transactions/`, `landing/returns/` |
+| `batch/reference` | Calendar, Stores, Regions, Promotions | `landing/calendar/`, `landing/stores/`, `landing/regions/`, `landing/promotions/` |
+| `batch/reference_changes` | defect rows for the reference tables (send as a later batch) | the same landing folders, after the first load |
+| `batch/special` | file whose `quantity` column is renamed `qty` (schema drift test) | `landing/transactions/` |
+| `mongo` | `customers_*.ndjson`, `products_*.ndjson` for stages `initial`, `changes_1`, `changes_2`, `defects` | `reference/` |
+| `kafka/master_ids.json` | real customer, product and store IDs for the Kafka generator | `reference/` |
+| `answer_key` | every planted defect (file, row, code, expected action) | not ingested; use it to verify quality results |
+
+What the data contains:
+- The calendar covers 1997-01-01 to 2026-12-31, so live Kafka events still join to it.
+- July 1998 is an incident month, with a volume spike and about 8% bad rows (about 1% in other months).
+- A `channel` column appears from September 1998, to test schema evolution.
+
+## Run order
+
+1. **Setup:** run `00_setup/01_create_schemas`.
+2. **CSV:** upload the batch files to `landing/<dataset>/`, then run `01_bronze/csv_adls/01_csv_autoloader_ingest`.
+3. **MongoDB:** for each stage, in the order `initial`, `changes_1`, `changes_2`, `defects`:
+   1. Run `01_bronze/mongodb/00_mongo_source_loader` with that `stage`.
+   2. Run `01_bronze/mongodb/01_mongodb_ingest`.
+
+   Running the ingest after every stage keeps every document version in Bronze. To reload from scratch, run the `initial` stage with `reset = yes`.
+4. **Kafka:**
+   1. Run `01_bronze/kafka/01_kafka_event_generator` (parameters `duration_sec`, `orders_per_sec`).
+   2. Run `01_bronze/kafka/02_kafka_bronze_ingest`. It can be scheduled every few minutes.
+5. **Silver:** run the Silver pipeline (see below).
+6. **Gold:** run the `gold_batch` pipeline, then the `gold_realtime` pipeline (it joins to the dimensions of `gold_batch`).
+7. **Governance and tests:** run `03_gold/01_gold_governance`, then `03_gold/02_gold_tests`.
+
+Each ingestion notebook is idempotent: a rerun adds 0 rows.
