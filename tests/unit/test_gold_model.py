@@ -131,3 +131,66 @@ def gold_dims(spark, s):
         out[name] = T.scd2_dim(h, name.replace("dim_", "") + "_key", spec["id"], spec["columns"], **spec.get("unknown", {}))
     return out
 
+
+def test_store_sale_applies_promotion_and_computes_measures(spark):
+    s = silver(spark)
+    g = gold_dims(spark, s)
+    tx = spark.createDataFrame([("t1", d("1997-01-05"), 100, 1, 10, 3), ("t2", d("1997-02-05"), 100, 1, 10, 2)],
+                               "txn_id string, transaction_date date, product_id int, customer_id int, store_id int, quantity int")
+    tx = tx.withColumn("checkout_type", F.lit("STORE"))
+    out = by(T.store_sales(tx, g["dim_product"], g["dim_store"], g["dim_region"], g["dim_customer"], g["dim_promotion"]), "txn_id")
+    assert (out["t1"].gross_sales, out["t1"].discount_amount, out["t1"].net_sales, out["t1"].cost_amount, out["t1"].profit) == \
+           (D("6.00"), D("0.60"), D("5.40"), D("3.00"), D("2.40"))
+    assert out["t2"].discount_amount == D("0.00") and out["t2"].promotion_key is None   # promotion has ended
+    assert out["t1"].sales_channel == "STORE" and out["t1"].customer_key != -1 and out["t1"].region_key != -1
+
+
+def test_cancelled_online_line_reduces_totals(spark):
+    s = silver(spark)
+    g = gold_dims(spark, s)
+    ev = spark.createDataFrame(
+        [("e1", "ORDER_PLACED", "A", ts("2026-10-17 10:00:10"), d("2026-10-17"), 1, 10, 100, 2, D("2.00"), D("0.00"), D("4.00"), "CARD"),
+         ("e2", "ORDER_CANCELLED", "A", ts("2026-10-17 10:05:00"), d("2026-10-17"), 1, 10, 100, 2, D("2.00"), D("0.00"), D("4.00"), "CARD")],
+        "event_id string, event_type string, order_id string, event_timestamp timestamp, event_date date, customer_id int, "
+        "store_id int, product_id int, quantity int, unit_price decimal(10,2), discount_amount decimal(10,2), "
+        "order_amount decimal(10,2), payment_method string")
+    out = T.online_sales(ev, g["dim_product"], g["dim_store"], g["dim_region"], g["dim_customer"])
+    assert out.agg(F.sum("quantity"), F.sum("net_sales"), F.sum("profit")).first() == (0, D("0.00"), D("0.00"))
+    assert by(out, "event_id")["e2"].quantity == -2
+
+
+def test_fact_sales_identities_hold(spark):
+    s = silver(spark)
+    g = gold_dims(spark, s)
+    tx = spark.createDataFrame([("t1", d("1997-01-05"), 100, 1, 10, 3)],
+                               "txn_id string, transaction_date date, product_id int, customer_id int, store_id int, quantity int")
+    tx = tx.withColumn("checkout_type", F.lit("STORE"))
+    ev = spark.createDataFrame([], "event_id string, event_type string, order_id string, event_timestamp timestamp, event_date date, "
+                                   "customer_id int, store_id int, product_id int, quantity int, unit_price decimal(10,2), "
+                                   "discount_amount decimal(10,2), order_amount decimal(10,2), payment_method string")
+    f = T.fact_sales(tx, ev, g["dim_product"], g["dim_store"], g["dim_region"], g["dim_customer"], g["dim_promotion"])
+    assert f.where("net_sales <> gross_sales - discount_amount OR profit <> net_sales - cost_amount").count() == 0
+
+
+def test_fact_returns_values_at_the_price_valid_on_the_return_date(spark):
+    s = silver(spark)
+    g = gold_dims(spark, s)
+    r = spark.createDataFrame([("r1", d("1997-01-20"), 100, 10, 2)],
+                              "return_id string, return_date date, product_id int, store_id int, quantity int")
+    r = r.withColumn("return_reason", F.lit("DAMAGED"))
+    out = T.fact_returns(r, g["dim_product"], g["dim_store"], g["dim_region"]).first()
+    assert (out.return_value, out.return_cost) == (D("4.00"), D("2.00")) and out.store_key != -1
+
+
+def test_best_promotion_takes_highest_discount_and_respects_region(spark):
+    s = silver(spark)
+    extra = spark.createDataFrame(
+        [(2, "Alpha 20", "PERCENT_OFF", D("20.00"), d("1997-01-01"), d("1997-01-31"), "Alpha", "South West")],
+        s["promotions"].schema)
+    s["promotions"] = s["promotions"].unionByName(extra)
+    p = gold_dims(spark, s)["dim_promotion"]
+    lines = spark.createDataFrame([("a", d("1997-01-05"), "Alpha", "North West"), ("b", d("1997-01-05"), "Alpha", "South West"),
+                                   ("c", d("1997-03-05"), "Alpha", "North West")], "_line_id string, _date date, _brand string, _region string")
+    out = by(T.best_promotion(lines, p), "_line_id")
+    assert out["a"].discount_pct == D("10.00") and out["b"].discount_pct == D("20.00") and "c" not in out
+
