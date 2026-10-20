@@ -50,7 +50,7 @@ The notebooks are Databricks source files (`.py` with `# Databricks notebook sou
 | What | Details |
 |---|---|
 | Unity Catalog catalog | default `capstone_db_ws` (one per environment) |
-| ADLS Gen2 storage account | containers `landing`, `reference` |
+| ADLS Gen2 storage account | container `landing` (reference files are in the Volume `bronze.reference`) |
 | Key Vault backed secret scope | default name `keyvault` |
 | MongoDB Atlas | database `maven_db`, collections `customers` and `products` |
 | Confluent Cloud | topics `online_orders` and `store_inventory_events` |
