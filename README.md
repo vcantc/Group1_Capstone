@@ -153,3 +153,65 @@ All Bronze tables are append only. Values are kept as strings, and the raw data 
 **Event generator:**
 - The generator plants defects at the Data Dictionary rates: malformed JSON, missing IDs, bad quantities, unknown foreign keys, amount mismatches, unknown payment methods and event types, bad or late timestamps, orphan cancellations, out-of-order events and 2% duplicates.
 - The label of each message is written only to `logging.kafka_answer_key`; it is never sent to Kafka.
+
+## Silver
+
+One Lakeflow Declarative Pipeline runs all of Silver. Silver does four things only: quality checks, quarantine, cleaning/typing and removal of exact duplicates. The five dimension datasets (customers, products, stores, regions, promotions) are also kept as SCD Type 2 history here, with the built-in AUTO CDC flow. Joins between tables belong to Gold.
+
+### Pipeline settings
+
+| Setting | Value |
+|---|---|
+| Root folder | `02_silver` |
+| Source folders | `batch/`, `streaming/`, `quality/` |
+| Default catalog / schema | your catalog / `silver` |
+| Configuration | `source_catalog = <catalog that holds the bronze schema>` (required, no default) |
+
+### How a table is built
+
+Every Silver table is a **streaming table** (incremental, checkpointed). `rules.publish()` creates two per dataset:
+
+```
+silver.{name}      clean rows, typed columns, ingestion_ts, dq_flags (and source_file for CSV)
+quarantine.{name}  rejected rows: dataset, reasons, raw_record, source_file, ingestion_ts
+```
+
+For the five dimension datasets, `silver.{name}` is the target of `create_auto_cdc_flow(stored_as_scd_type=2)`: one row per version with `__START_AT` and `__END_AT` (NULL while current). Customers and products are sequenced by `last_modified`, the CSV dimensions by `ingestion_ts`. The flow reads the good rows through a temporary view `{name}_clean`, which is not stored in the catalog; AUTO CDC needs a named source, and the check logic is written once.
+
+A rule is `(action, kpi, name, SQL condition that is TRUE for a good row)`. A missing value passes a rule; completeness rules catch it.
+
+| Action | Effect |
+|---|---|
+| **quarantine** | the row goes to `quarantine.<name>` with the reason `kpi:rule` |
+| **warn** | the row stays in `silver.<name>`; `kpi:rule` is listed in `dq_flags` |
+| **fail** | the update stops. Used once: Bronze must provide `_ingested_at` |
+
+The KPIs are completeness, validity, accuracy, consistency, referential integrity and uniqueness. Referential integrity is checked against the Silver reference tables (a stream-static join). Exact duplicates are the only rows removed silently: CSV and Mongo rows equal on their raw columns (transactions on their business key), Kafka events by `event_id` within a 1 hour watermark.
+
+Typing is safe: a value that cannot be converted becomes NULL and a rule catches it. Nothing raises an error on bad data.
+
+### Data quality summary: `logging.dq_metrics`
+
+A materialized view (the one place Silver needs a full recomputation) with one row per table and rule: `table_name, kpi, rule, action, records_checked, records_failed, failure_pct, run_ts`. Rules that failed nothing still appear, and `uniqueness:exact_duplicate` compares Bronze rows with Silver plus quarantine.
+
+### Tables
+
+| Silver table | Grain | Source | Notable rules |
+|---|---|---|---|
+| `calendar` | one row per date | CSV | date must parse |
+| `regions` | one row per `region_id` and load | CSV | sales region present (quarantine) and approved (warn) |
+| `stores` | one row per `store_id` and load | CSV | region must exist; areas and dates consistent |
+| `promotions` | one row per `promotion_id` and load | CSV | valid dates and discount; brand should exist (warn) |
+| `transactions` | one row per sales line (`txn_id`) | CSV | dates, keys, positive quantity, foreign keys, rescued data rejected |
+| `returns` | one row per return line (`return_id`) | CSV | foreign keys, positive quantity; reason normalised (unknown becomes `UNKNOWN`) |
+| `customers` | every customer version | MongoDB | ID, children counts and country required; email, birthdate, member card checked. Contains PII |
+| `products` | every product version | MongoDB | positive price; cost not above price (warn) |
+| `online_orders` | one row per `event_id` | Kafka | valid JSON, IDs, event type, payment method, foreign keys; amount mismatch, orphan cancellation, late events are warnings |
+| `inventory_events` | one row per `event_id` | Kafka | valid JSON, event type, foreign keys, non-zero quantity, sign matches type; late events are a warning |
+
+### Streaming details (`silver_kafka.py`)
+
+- The JSON payload is parsed in Silver. A malformed message is quarantined with its original text.
+- The watermark uses the event time capped at the Kafka arrival time, so one event stamped in the future cannot move it ahead.
+- Messages without an `event_id` are keyed by Kafka partition and offset, so they are never merged with each other.
+- An event is **late** when it reaches Kafka more than 15 minutes after its event time.
