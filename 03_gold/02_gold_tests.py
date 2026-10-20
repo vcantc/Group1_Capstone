@@ -107,3 +107,50 @@ moved = scalar("SELECT count(*) FROM (SELECT customer_id FROM gold.dim_customer 
 record("A5", "scd2", "customers who moved (history to demonstrate)", "warn", "> 0", moved, moved > 0)
 
 # COMMAND ----------
+
+# MAGIC %md ## B. Row-count reconciliation and the unit bridge
+
+# COMMAND ----------
+
+expect_equal("B1", "rows", "fact_sales = silver transactions + online_orders",
+             "SELECT (SELECT count(*) FROM silver.transactions) + (SELECT count(*) FROM silver.online_orders)",
+             "SELECT count(*) FROM gold.fact_sales")
+expect_equal("B2", "rows", "fact_returns = silver returns",
+             "SELECT count(*) FROM silver.returns", "SELECT count(*) FROM gold.fact_returns")
+expect_equal("B3", "rows", "dim_customer customers = silver customers",
+             "SELECT count(DISTINCT customer_id) FROM silver.customers",
+             "SELECT count(DISTINCT customer_id) FROM gold.dim_customer WHERE customer_id IS NOT NULL")
+# Effective dates are DATEs, so two versions on the same day become one (the later): count days, not timestamps
+expect_equal("B3", "rows", "dim_customer versions = silver versions (one per customer and day)",
+             "SELECT count(DISTINCT customer_id, to_date(last_modified)) FROM silver.customers",
+             "SELECT count(*) FROM gold.dim_customer WHERE customer_id IS NOT NULL")
+for dim, source in {"dim_store": "stores", "dim_product": "products", "dim_region": "regions",
+                    "dim_promotion": "promotions", "dim_date": "calendar"}.items():
+    expect_equal("B4", "rows", f"{dim} = silver.{source} + UNKNOWN",
+                 f"SELECT count(*) + 1 FROM silver.{source}", f"SELECT count(*) FROM gold.{dim}")
+
+# Unit bridge for store sales: Bronze units - quarantined units - removed duplicates = Silver units = Gold units
+bronze_units = scalar("SELECT sum(try_cast(quantity AS INT)) FROM bronze.bronze_transactions")
+quarantined_units = scalar("SELECT sum(try_cast(get_json_object(raw_record, '$.quantity') AS INT)) FROM quarantine.transactions")
+silver_units = scalar("SELECT sum(quantity) FROM silver.transactions")
+gold_store_units = scalar("SELECT sum(quantity) FROM gold.fact_sales WHERE sales_channel = 'STORE'")
+online_silver = scalar("SELECT sum(CASE WHEN event_type = 'ORDER_CANCELLED' THEN -quantity ELSE quantity END) FROM silver.online_orders")
+online_gold = scalar("SELECT sum(quantity) FROM gold.fact_sales WHERE sales_channel = 'ONLINE'")
+removed = (bronze_units or 0) - (quarantined_units or 0) - (silver_units or 0)
+bridge = [("store_units", 1, "bronze", bronze_units, "rows as landed (unparseable quantities count as 0)"),
+          ("store_units", 2, "quarantined", quarantined_units, "rows rejected by Silver rules, see quarantine.transactions"),
+          ("store_units", 3, "duplicates_removed", removed, "exact repeated rows dropped in Silver (remainder of the bridge)"),
+          ("store_units", 4, "silver", silver_units, "silver.transactions"),
+          ("store_units", 5, "gold", gold_store_units, "gold.fact_sales store rows"),
+          ("online_units", 1, "silver", online_silver, "placed minus cancelled in silver.online_orders"),
+          ("online_units", 2, "gold", online_gold, "gold.fact_sales online rows (signed)")]
+(spark.createDataFrame([(RUN_ID, RUN_TS, m, s, step, None if v is None else int(v), reason) for m, s, step, v, reason in bridge],
+                       "run_id string, run_ts timestamp, metric string, step_order int, step string, units bigint, reason string")
+      .write.mode("append").saveAsTable("logging.gold_reconciliation"))
+record("B5", "rows", "store units: silver = gold", "critical", silver_units, gold_store_units,
+       silver_units == gold_store_units, abs((silver_units or 0) - (gold_store_units or 0)))
+record("B5", "rows", "online units: silver placed - cancelled = gold", "critical", online_silver, online_gold,
+       online_silver == online_gold, abs((online_silver or 0) - (online_gold or 0)))
+record("B5", "rows", "duplicates removed is not negative", "warn", ">= 0", removed, removed >= 0)
+
+# COMMAND ----------
