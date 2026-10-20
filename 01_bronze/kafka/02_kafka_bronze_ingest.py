@@ -4,6 +4,7 @@
 # MAGIC Reads the topics `online_orders` and `store_inventory_events` over SASL_SSL (TLS) and appends every message as it arrived: the raw text in `_raw_payload` plus Kafka key, topic, partition, offset and timestamp. Nothing is parsed or dropped, so malformed messages are kept; Silver parses, validates and removes duplicates.
 # MAGIC `trigger(availableNow)` reads what is new and stops, so a job can run it every few minutes. The checkpoint (in a Unity Catalog Volume) remembers the offsets.
 # MAGIC Stream health of every run (throughput, lag, last event time, quarantined events) goes to `logging.kafka_health`.
+# MAGIC
 
 # COMMAND ----------
 
