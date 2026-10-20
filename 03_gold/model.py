@@ -71,3 +71,63 @@ def as_of(df, dim, id_col, date_col, take, dim_id=None):
         out = out.withColumn(name, F.coalesce(v, F.lit(UNKNOWN_KEY)) if name.endswith("_key") else v)
     return out.drop("_d_id", "_d_from", "_d_to", *[f"_d_{c}" for c in take])
 
+
+# ----------------------------------------------------------------------------- dimensions
+CUSTOMER_COLS = ["customer_id", "customer_acct_num", "first_name", "last_name", "customer_address", "customer_city",
+                 "customer_state_province", "customer_postal_code", "customer_country", "birthdate", "marital_status",
+                 "yearly_income", "gender", "total_children", "num_children_at_home", "education", "acct_open_date",
+                 "member_card", "occupation", "homeowner", "email", "phone"]
+
+# One entry per SCD2 dimension: Silver source (already an AUTO CDC SCD2 table), business key and output columns.
+DIMENSIONS = {
+    "dim_region": {"silver": "regions", "id": "region_id",
+                   "about": "Sales districts and regions; the row filter works on sales_region.",
+                   "columns": ["region_id", "sales_district", "sales_region"]},
+    "dim_store": {"silver": "stores", "id": "store_id",
+                  "about": "Store master data with its region_id and the grocery share of the floor area.",
+                  "columns": ["store_id", "region_id", "store_name", "store_type", "store_street_address", "store_city",
+                              "store_state", "store_country", "store_phone", "first_opened_date", "last_remodel_date",
+                              "total_sqft", "grocery_sqft", ratio("grocery_sqft", "total_sqft").alias("grocery_pct")]},
+    "dim_product": {"silver": "products", "id": "product_id",
+                    "about": "Product attributes, price and cost as they were over time. unit_cost is FINANCIAL.",
+                    "columns": ["product_id", "product_brand", "product_name", "product_sku", "product_category",
+                                F.col("product_retail_price").alias("retail_price"), F.col("product_cost").alias("unit_cost"),
+                                F.col("product_weight").alias("weight"), F.col("recyclable").alias("is_recyclable"),
+                                F.col("low_fat").alias("is_low_fat")]},
+    "dim_promotion": {"silver": "promotions", "id": "promotion_id",
+                      "about": "Percent-off promotions by brand, date range and region; sales_region NULL means all regions.",
+                      "columns": ["promotion_id", "promotion_name", "promotion_type", "discount_pct", "start_date", "end_date",
+                                  "product_brand", "sales_region"],
+                      "unknown": {"product_brand": None, "sales_region": None}},   # the UNKNOWN row must never match a sale
+    "dim_customer": {"silver": "customers", "id": "customer_id",
+                     "about": "Customer history: one row per version with its validity dates. Contains PII.",
+                     "columns": CUSTOMER_COLS},
+}
+
+
+def dim_date(calendar):
+    d = F.col("date")
+    out = calendar.where(d.isNotNull()).select(
+        date_key(d).alias("date_key"), d.alias("date"), F.year(d).alias("year"), F.quarter(d).alias("quarter"),
+        F.month(d).alias("month"), F.date_format(d, "MMMM").alias("month_name"),
+        F.date_format(d, "yyyy-MM").alias("year_month"), F.weekofyear(d).alias("week_of_year"),
+        F.dayofmonth(d).alias("day_of_month"), (F.expr("weekday(`date`)") + 1).alias("day_of_week"),   # 1 = Monday
+        F.date_format(d, "EEEE").alias("day_name"), F.dayofweek(d).isin(1, 7).alias("is_weekend"))
+    return with_unknown(out, "date_key")
+
+
+def scd2_dim(history, key_name, id_col, columns, **unknown):
+    """Dimension rows from a Silver SCD2 table (AUTO CDC columns __START_AT, __END_AT).
+
+    A key's first version is valid from 1900-01-01, later ones from their own start date; effective_to is the next
+    version's start (end exclusive) or 9999-12-31 while open. Dates have day grain, so a version replaced on the day it
+    started is dropped. The surrogate key hashes the business key and the exact start time."""
+    first = F.row_number().over(Window.partitionBy(id_col).orderBy("__START_AT")) == 1
+    h = (history.where(F.col(id_col).isNotNull())
+                .withColumn("effective_from", F.when(first, F.lit(FIRST_FROM).cast("date")).otherwise(F.to_date("__START_AT")))
+                .withColumn("effective_to", F.coalesce(F.to_date("__END_AT"), F.lit(OPEN_END).cast("date")))
+                .withColumn("is_current", F.col("__END_AT").isNull())
+                .where("effective_from < effective_to"))
+    out = h.select(key(id_col, "__START_AT").alias(key_name), *columns, "effective_from", "effective_to", "is_current")
+    return with_unknown(out, key_name, **unknown)
+
