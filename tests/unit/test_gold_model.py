@@ -42,3 +42,33 @@ def test_with_unknown_adds_one_row_with_key_minus_one(spark):
     out = T.with_unknown(spark.createDataFrame([(1, "a")], "k long, name string"), "k")
     assert by(out, "k")[-1].name == "UNKNOWN" and out.count() == 2
 
+
+# ----------------------------------------------------------------------------- SCD2
+def test_scd2_versions_have_continuous_validity(spark):
+    out = dim(spark, [(1, "Seattle", ts("2026-10-01 00:00:00"), ts("2026-10-08 09:00:00")),
+                      (1, "Portland", ts("2026-10-08 09:00:00"), None)])
+    v = out.where("id = 1").orderBy("effective_from").collect()
+    assert [(x.city, x.effective_from, x.effective_to, x.is_current) for x in v] == [
+        ("Seattle", d("1900-01-01"), d("2026-10-08"), False), ("Portland", d("2026-10-08"), d("9999-12-31"), True)]
+
+
+def test_scd2_drops_a_version_replaced_on_the_day_it_started(spark):
+    out = dim(spark, [(1, "A", ts("2026-10-01 00:00:00"), ts("2026-10-02 08:00:00")),
+                      (1, "B", ts("2026-10-02 08:00:00"), ts("2026-10-02 09:00:00")),
+                      (1, "C", ts("2026-10-02 09:00:00"), None)])
+    assert sorted(r.city for r in out.where("id = 1").collect()) == ["A", "C"]    # B lived and died on the same day
+
+
+def test_scd2_keys_are_unique_stable_and_include_unknown(spark):
+    rows = [(1, "A", ts("2026-10-01 00:00:00"), ts("2026-10-05 00:00:00")), (1, "B", ts("2026-10-05 00:00:00"), None),
+            (2, "C", ts("2026-10-01 00:00:00"), None)]
+    a, b = dim(spark, rows), dim(spark, rows)
+    assert a.select("k").distinct().count() == a.count() == 4            # 3 versions + UNKNOWN
+    assert sorted(r.k for r in a.collect()) == sorted(r.k for r in b.collect())
+    assert a.where("k = -1").count() == 1
+
+
+def test_scd2_ignores_rows_without_business_key(spark):
+    out = dim(spark, [(None, "X", ts("2026-10-01 00:00:00"), None)])
+    assert out.count() == 1                                              # only UNKNOWN
+
