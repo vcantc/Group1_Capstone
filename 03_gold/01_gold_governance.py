@@ -168,3 +168,35 @@ for name, source, region, cols in VIEWS:
         f"AS SELECT {', '.join(column(*c) for c in cols)} FROM {qualify(source)} {where}", f"view {name}")
 print("views:", [v[0] for v in VIEWS])
 
+# COMMAND ----------
+
+# MAGIC %md ## Governed tags
+# MAGIC Tag key `classification`: `PII`, `FINANCIAL`, `INTERNAL`, `PUBLIC`.
+
+# COMMAND ----------
+
+PII_COLUMNS = ["first_name", "last_name", "customer_acct_num", "customer_address", "customer_postal_code", "birthdate", "email", "phone"]
+COLUMN_TAGS = ([("dim_customer", c, "PII") for c in PII_COLUMNS]
+               + [("dim_product", "unit_cost", "FINANCIAL"), ("fact_sales", "unit_cost", "FINANCIAL"),
+                  ("fact_sales", "cost_amount", "FINANCIAL"), ("fact_sales", "profit", "FINANCIAL"),
+                  ("fact_returns", "return_cost", "FINANCIAL")]
+               + [(t, c, "FINANCIAL") for t in ("agg_sales_monthly_region", "agg_sales_monthly_category")
+                  for c in ("cost_amount", "profit", "margin_pct")]
+               + [(t, "profit", "FINANCIAL") for t in ("agg_sales_daily_store", "agg_product_sales", "agg_store_sales")])
+
+
+def tag_column(table, col, value):
+    """ALTER TABLE works for managed tables; materialized and streaming tables may need SET TAG ON COLUMN."""
+    try:
+        spark.sql(f"ALTER TABLE {G}.{table} ALTER COLUMN {col} SET TAGS ('classification' = '{value}')")
+    except Exception:
+        run(f"SET TAG ON COLUMN {G}.{table}.{col} classification = {value}", f"tag {table}.{col}")
+
+
+for table, col, value in COLUMN_TAGS:
+    tag_column(table, col, value)
+run(f"ALTER TABLE {G}.dim_date SET TAGS ('classification' = 'PUBLIC')", "tag dim_date")
+run(f"ALTER TABLE {G}.region_access SET TAGS ('classification' = 'INTERNAL')", "tag region_access")
+for schema in ("quarantine", "logging"):
+    run(f"ALTER SCHEMA {CATALOG}.{schema} SET TAGS ('classification' = 'INTERNAL')", f"tag schema {schema}")
+
