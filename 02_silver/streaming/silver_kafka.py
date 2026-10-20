@@ -83,3 +83,16 @@ publish("online_orders", "online_orders", orders, ORDERS,
         comment=describe("Validated online order events (placed and cancelled).", "one row per event_id",
                          "bronze Kafka topic online_orders",
                          "event_timestamp is event time, ingestion_ts is when Bronze loaded the message."))
+
+# ----------------------------------------------------------------------------- inventory events
+INVENTORY = ["event_id", "event_type", "event_timestamp", "event_date", "store_id", "product_id", "quantity_change", "reason_code"]
+publish("inventory_events", "store_inventory_events", lambda: events("store_inventory_events"), INVENTORY,
+        COMMON + complete("event_type", "quantity_change")
+        + valid("event_type_known", f"event_type IN ({sql_list(INVENTORY_EVENTS)})")
+        + accurate("quantity_not_zero", "quantity_change <> 0")
+        + consistent("sign_matches_type", "event_type = 'ADJUSTMENT' OR (event_type = 'RESTOCK' AND quantity_change > 0) "
+                                          "OR (event_type = 'WRITE_OFF' AND quantity_change < 0)"),
+        refs={"store_id": ("stores", "store_id"), "product_id": ("products", "product_id")},
+        comment=describe("Validated store inventory movements (restock, adjustment, write-off).", "one row per event_id",
+                         "bronze Kafka topic store_inventory_events",
+                         "quantity_change is signed: positive adds stock, negative removes stock."))
