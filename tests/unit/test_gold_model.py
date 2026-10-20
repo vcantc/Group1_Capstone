@@ -194,3 +194,15 @@ def test_best_promotion_takes_highest_discount_and_respects_region(spark):
     out = by(T.best_promotion(lines, p), "_line_id")
     assert out["a"].discount_pct == D("10.00") and out["b"].discount_pct == D("20.00") and "c" not in out
 
+
+# ----------------------------------------------------------------------------- aggregates
+def test_monthly_growth_compares_with_the_previous_month(spark):
+    sliced = spark.createDataFrame(
+        [("1998-01", "NW", "STORE", d("1998-01-10"), 1, D("100.00"), D("0.00"), D("100.00"), D("60.00"), D("40.00")),
+         ("1998-02", "NW", "STORE", d("1998-02-10"), 1, D("150.00"), D("0.00"), D("150.00"), D("90.00"), D("60.00"))],
+        "year_month string, sales_region string, sales_channel string, sale_date date, quantity int, gross_sales decimal(18,2), "
+        "discount_amount decimal(18,2), net_sales decimal(18,2), cost_amount decimal(18,2), profit decimal(18,2)"
+    ).withColumn("_month", F.trunc("sale_date", "month"))
+    out = by(T.agg_sales_monthly(sliced, "sales_region"), "year_month")
+    assert out["1998-01"].growth_pct is None and out["1998-02"].growth_pct == D("0.5000")
+    assert out["1998-02"].margin_pct == D("0.4000")
