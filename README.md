@@ -99,8 +99,8 @@ Created by `01_create_schemas`:
 | `batch/reference` | Calendar, Stores, Regions, Promotions | `landing/calendar/`, `landing/stores/`, `landing/regions/`, `landing/promotions/` |
 | `batch/reference_changes` | defect rows for the reference tables (send as a later batch) | the same landing folders, after the first load |
 | `batch/special` | file whose `quantity` column is renamed `qty` (schema drift test) | `landing/transactions/` |
-| `mongo` | `customers_*.ndjson`, `products_*.ndjson` for stages `initial`, `changes_1`, `changes_2`, `defects` | `reference/` |
-| `kafka/master_ids.json` | real customer, product and store IDs for the Kafka generator | `reference/` |
+| `mongo` | `customers_*.ndjson`, `products_*.ndjson` for stages `initial`, `changes_1`, `changes_2`, `defects` | Volume `/Volumes/<catalog>/bronze/reference/` |
+| `kafka/master_ids.json` | real customer, product and store IDs for the Kafka generator | Volume `/Volumes/<catalog>/bronze/reference/` |
 | `answer_key` | every planted defect (file, row, code, expected action) | not ingested; use it to verify quality results |
 
 What the data contains:
