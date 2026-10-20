@@ -211,3 +211,40 @@ expect_equal("D4", "aggregates", "lifetime_net_sales = customer-attributed net_s
              "SELECT sum(lifetime_net_sales) FROM gold.agg_customer_summary", tolerance=0.01)
 
 # COMMAND ----------
+
+# MAGIC %md ## E. Cross-row quality checks (rules that are not in Silver)
+# MAGIC Silver checks one row at a time. These warn-level checks look across rows and tables and report how much of the data
+# MAGIC they touch (`difference` = failing percent), so the dashboards' accuracy is known. They never stop the job.
+
+# COMMAND ----------
+
+def share_check(test_id, name, bad_sql, total_sql):
+    """Warn-level accuracy check. bad_sql counts the rows that break the rule, total_sql the rows checked (both return one number).
+    Records the failing count as actual and the failing percent as difference."""
+    bad, total = scalar(bad_sql) or 0, scalar(total_sql) or 0
+    record(test_id, "accuracy", name, "warn", 0, bad, bad == 0, 100 * bad / total if total else 0)
+
+
+SOLD = "SELECT product_id, store_id, min(transaction_date) AS first_sale, sum(quantity) AS sold FROM silver.transactions GROUP BY 1, 2"
+RETURNED = "SELECT product_id, store_id, min(return_date) AS first_return, sum(quantity) AS returned FROM silver.returns GROUP BY 1, 2"
+share_check("E1", "return dated before the first sale of that product in that store",
+            f"SELECT count(*) FROM ({RETURNED}) r JOIN ({SOLD}) s USING (product_id, store_id) WHERE r.first_return < s.first_sale",
+            f"SELECT count(*) FROM ({RETURNED})")
+share_check("E2", "returned units above units sold (product and store)",
+            f"SELECT count(*) FROM ({RETURNED}) r JOIN ({SOLD}) s USING (product_id, store_id) WHERE r.returned > s.sold",
+            f"SELECT count(*) FROM ({RETURNED})")
+share_check("E3", "return with no sale of that product in that store",
+            f"SELECT count(*) FROM ({RETURNED}) r LEFT ANTI JOIN ({SOLD}) s USING (product_id, store_id)",
+            f"SELECT count(*) FROM ({RETURNED})")
+share_check("E4", "current promotions overlapping another for the same brand and region",
+            "SELECT count(DISTINCT a.promotion_id) FROM silver.promotions a JOIN silver.promotions b "
+            "ON a.promotion_id <> b.promotion_id AND a.product_brand = b.product_brand "
+            "AND (a.sales_region IS NULL OR b.sales_region IS NULL OR a.sales_region = b.sales_region) "
+            "AND a.start_date <= b.end_date AND b.start_date <= a.end_date WHERE a.__END_AT IS NULL AND b.__END_AT IS NULL",
+            "SELECT count(*) FROM silver.promotions WHERE __END_AT IS NULL")
+share_check("E5", "current products sharing a SKU with another product",
+            "SELECT count(*) FROM silver.products p WHERE __END_AT IS NULL AND EXISTS "
+            "(SELECT 1 FROM silver.products o WHERE o.__END_AT IS NULL AND o.product_sku = p.product_sku AND o.product_id <> p.product_id)",
+            "SELECT count(*) FROM silver.products WHERE __END_AT IS NULL")
+
+# COMMAND ----------
