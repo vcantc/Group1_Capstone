@@ -3,7 +3,7 @@
 # MAGIC # 01_csv_autoloader_ingest: CSV files on ADLS to Bronze
 # MAGIC Auto Loader reads every new file in `landing/<dataset>/` and appends it to `bronze.bronze_<dataset>`. Every column stays a string.
 # MAGIC The checkpoint remembers loaded files, so a rerun adds 0 rows. New columns are added to the table, unparseable values go to `_rescued_data`.
-# MAGIC Metadata on every row: `_ingested_at`, `_source_file`, `_source_system`, `_batch_id`.
+# MAGIC Metadata on every row: `_ingested_at`, `_source_file`, `_source_system`, `_batch_id`, plus `_rescued_data` from Auto Loader.
 
 # COMMAND ----------
 
