@@ -49,3 +49,16 @@ def fact_online_orders():
 def fact_inventory_events():
     return T.fact_inventory_events(stream("inventory_events"), dimension("dim_product"), dimension("dim_store"))
 
+
+@dlt.table(name="agg_orders_per_minute", table_properties=GOLD_PROPS,
+           comment=describe("Orders, revenue and active customers per minute.", "event_minute", "gold.fact_online_orders",
+                            extra="revenue = placed order_amount minus cancelled order_amount."))
+def agg_orders_per_minute():
+    return T.agg_orders_per_minute(dlt.read("fact_online_orders"))
+
+
+@dlt.table(name="agg_payment_mix_minute", table_properties=GOLD_PROPS,
+           comment=describe("Orders and revenue by payment method per minute.", "event_minute, payment_method",
+                            "gold.fact_online_orders"))
+def agg_payment_mix_minute():
+    return T.agg_payment_mix_minute(dlt.read("fact_online_orders"))
