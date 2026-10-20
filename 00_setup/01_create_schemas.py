@@ -14,7 +14,7 @@ SCHEMAS = {
     SILVER:     "Cleaned, typed and deduplicated data",
     GOLD:       "Business-ready facts, dimensions and KPIs",
     QUARANTINE: "Rows rejected by Silver quality rules, one table per Silver table. Engineers only",
-    LOGGING:    "Ingestion log, Kafka run metrics and answer key",
+    LOGGING:    "Ingestion log, Kafka stream health, data quality metrics, test results and answer key",
 }
 
 # Fail early and clearly when a secret or a container is missing
