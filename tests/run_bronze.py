@@ -341,3 +341,25 @@ bronze_orders = spark.table("spark_catalog.bronze.bronze_online_orders")
 expect(set(bronze_orders.columns) == {"_raw_payload", "_kafka_key", "_kafka_topic", "_kafka_partition", "_kafka_offset",
                                       "_kafka_timestamp", "_ingested_at", "_source_system", "_batch_id"}, f"kafka bronze columns {bronze_orders.columns}")
 expect(bronze_orders.where("try_parse_json(_raw_payload) IS NULL").count() > 0, "malformed message was not kept")
+
+# ---------------------------------------------------------------- 5. documentation and logs
+print("== comments, properties, logs")
+for t in ("transactions", "returns", "calendar", "stores", "regions", "promotions", "customers", "products", "online_orders", "store_inventory_events"):
+    full = f"spark_catalog.bronze.bronze_{t}"
+    comment = spark.sql(f"DESCRIBE TABLE EXTENDED {full}").where("col_name = 'Comment'").collect()
+    props = spark.sql(f"SHOW TBLPROPERTIES {full}").collect()
+    expect(comment and comment[0][1].startswith("Bronze:"), f"{t}: table comment missing")
+    expect(any(r[0] == "data_owner" for r in props), f"{t}: data_owner property missing")
+log = spark.table("spark_catalog.logging.bronze_ingestion_log")
+print("  ingestion log rows:", log.count(), "| failed:", log.where("status <> 'SUCCEEDED'").count())
+expect(log.where("status <> 'SUCCEEDED'").count() == 0, "failed runs in the ingestion log")
+runs = spark.table("spark_catalog.logging.kafka_health")
+expect(runs.count() >= 6, f"kafka_health rows {runs.count()}")
+
+# ---------------------------------------------------------------- 6. export Bronze for the Silver test
+EXPORT = f"{WORK}/bronze_export"
+for r in spark.sql("SHOW TABLES IN spark_catalog.bronze").collect():
+    spark.table(f"spark_catalog.bronze.{r.tableName}").write.mode("overwrite").parquet(f"{EXPORT}/{r.tableName}")
+print("exported", sorted(os.listdir(EXPORT)))
+print("\nDONE:", "all checks passed" if not problems else f"{len(problems)} problem(s)")
+sys.exit(1 if problems else 0)
