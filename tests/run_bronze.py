@@ -148,3 +148,74 @@ class KafkaOrFiles(FakeReader):
                     .parquet(d))
         return super().load(path)
 
+
+# ------------------------------------------------------------ fake dbutils and notebook runner
+SECRETS = {"Mongo-host": "cluster0.example.mongodb.net", "Mongo-user": "user\x00", "Mongo-password": "p@ss/word",
+           "confluent-bootstrap": "pkc-test.confluent.cloud:9092", "confluent-api-key": "KEY", "confluent-api-secret": "SECRET",
+           "access-key": "ACCOUNTKEY=="}
+
+
+def local_path(p):
+    p = str(p)
+    if p.startswith("file://"):
+        return p[7:]
+    raise ValueError(f"not a test path: {p}")
+
+
+class FakeDbutils:
+    def __init__(self, params):
+        outer = self
+
+        class Widgets:
+            values = dict(params)
+
+            def text(self, name, default="", label=""):
+                self.values.setdefault(name, default)
+
+            def dropdown(self, name, default, choices, label=""):
+                assert default in choices
+                self.values.setdefault(name, default)
+
+            def get(self, name):
+                return self.values[name]
+
+        class Secrets:
+            def get(self, scope, key):
+                assert scope == outer.params.get("secret_scope", "keyvault"), scope
+                return SECRETS[key]
+
+            def list(self, scope):
+                return [types.SimpleNamespace(key=k.lower()) for k in outer.secret_keys]
+
+        class Fs:
+            def ls(self, p):
+                d = local_path(p)
+                return [types.SimpleNamespace(path=f"file://{os.path.join(d, n)}", name=n) for n in os.listdir(d)]
+
+        self.params, self.secret_keys = params, list(SECRETS)
+        self.widgets, self.secrets, self.fs = Widgets(), Secrets(), Fs()
+
+
+def run_notebook(path, params, ns=None, secret_keys=None):
+    """Executes a notebook-format .py: %run cells run the other file in the same namespace; %pip and %md are skipped."""
+    top = ns is None
+    if top:
+        db = FakeDbutils({"catalog": "spark_catalog", "storage_account": "acct", **params})
+        if secret_keys is not None:
+            db.secret_keys = secret_keys
+        ns = {"spark": SparkProxy(spark), "dbutils": db, "__name__": "__nb__", "STORE": STORE}
+    text = open(path, encoding="utf-8").read().replace("# Databricks notebook source\n", "", 1)
+    for cell in text.split("\n# COMMAND ----------\n"):
+        lines = [l for l in cell.strip().splitlines()]
+        if lines and all(l.startswith("# MAGIC") or not l.strip() for l in lines):
+            magic = " ".join(l.replace("# MAGIC", "").strip() for l in lines)
+            if magic.startswith("%run"):
+                rel = magic.split(None, 1)[1].strip()
+                target = os.path.normpath(os.path.join(os.path.dirname(path), rel))
+                run_notebook(target if target.endswith(".py") else target + ".py", params, ns)
+            continue
+        code = cell.replace('f"abfss://{container}@{STORAGE_ACCOUNT}.dfs.core.windows.net"', 'f"file://{STORE}/{container}"')
+        code = code.replace('f"/Volumes/{CATALOG}/{BRONZE}/checkpoints"', 'f"file://{STORE}/checkpoints"')
+        exec(compile(code, path, "exec"), ns)
+    return ns
+
