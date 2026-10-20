@@ -143,3 +143,26 @@ if ok:
             got = dq.filter(f"table_name = '{t}' AND rule = 'exact_duplicate'").first()["records_failed"]
             print(f"  {t}: exact duplicates removed {got}, planted {want}")
             expect(want <= got <= want + 14, f"{t}: removed {got} duplicates, planted {want} (a few genuine repeats are expected)")
+
+# ---------------------------------------------------------------- 4. Gold
+GOLD_SRC = os.environ.get("GOLD_DIR")
+if GOLD_SRC and ok:
+    shutil.copytree(GOLD_SRC, f"{WORK}/03_gold", ignore=shutil.ignore_patterns("__pycache__", "dashboards", "*.sql"))
+    for n in SILVER_TABLES:       # Gold dimensions read Silver as a stream; the test engine reads these parquet copies by path
+        outputs[n].write.mode("overwrite").parquet(f"{STREAM_ROOT}/{n}")
+    spark.sql("DROP DATABASE IF EXISTS spark_catalog.gold CASCADE")
+    spark.sql("CREATE DATABASE spark_catalog.gold")
+    # the open-source engine analyses a query when it is defined, so the batch pipeline runs in three steps
+    steps = [("gold_dims", "batch/gold_dimensions.py"), ("gold_facts", "batch/gold_facts.py"),
+             ("gold_aggs", "batch/gold_aggregates.py"), ("gold_realtime", "realtime/gold_realtime.py")]
+    ok_gold = all([pipeline(n, "03_gold", "gold", [f], [], INLINE_READS="1", STREAM_AS_BATCH="1") for n, f in steps])
+    print("\nGold tables:")
+    for t in spark.sql("show tables in spark_catalog.gold").collect():
+        if not t.isTemporary:
+            print(f"  {t.tableName:28s} {spark.table('spark_catalog.gold.' + t.tableName).count()}")
+    if ok_gold:
+        exec(open(os.path.join(HERE, "gold_checks.py")).read())
+
+
+print("\nDONE:", "all checks passed" if not problems else f"{len(problems)} problem(s)")
+sys.exit(1 if problems else 0)
