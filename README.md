@@ -75,7 +75,7 @@ Every notebook runs `00_config`, which reads these widgets:
 | `secret_scope` | `keyvault` | Key Vault backed scope |
 | `storage_account` | *(required)* | ADLS account name |
 | `landing_container` | `landing` | CSV landing folders |
-| `reference_container` | `reference` | `master_ids.json` and the Mongo source files |
+| `reference_container` | `reference` | `master_ids.json` and the Mongo source|
 
 ## Schemas
 
