@@ -96,3 +96,50 @@ def pipeline(name, root, database, files, stream_tables, **more_env):
 
 ok = pipeline("silver", "02_silver", "silver", ["batch/silver_mongo.py", "batch/silver_batch.py", "streaming/silver_kafka.py",
                                                   "quality/dq_metrics.py"], SILVER_TABLES, INLINE_READS="1")   # Mongo first: later files read its tables
+
+# ---------------------------------------------------------------- 3. checks
+def table(n):
+    return spark.table(f"spark_catalog.{n}")
+
+
+outputs = {}
+if ok:
+    for n in SILVER_TABLES:
+        outputs[n] = table(f"silver.{n}")
+        outputs[f"quarantine.{n}"] = table(f"quarantine.{n}")
+print("\ntables found:", len(outputs))
+contract.check(outputs, expect, spark)
+
+if ok:
+    EXPECTED = {}   # filled after the first verified run
+    print("\ncounts (clean, quarantine)")
+    for n in SILVER_TABLES:
+        got = (outputs[n].count(), outputs[f"quarantine.{n}"].count())
+        print(f"  {n:18s} {got}" + (f"  expected {EXPECTED[n]}" if n in EXPECTED else ""))
+        expect(n not in EXPECTED or got == EXPECTED[n], f"{n}: counts {got} differ from {EXPECTED.get(n)}")
+    key = [] if EXPORT else list(csv.DictReader(open(os.path.join(SYN, "answer_key", "injected_defects.csv"))))
+    planted = {}
+    for r in key:
+        if r["expected_action"] in ("Quarantine", "Rescued data then quarantine", "Fail the pipeline"):
+            planted.setdefault(r["dataset"], set()).add(f"{r['file']}#{r['row_in_file']}")
+    tbl = {"customers": "customers"}
+    for ds in (() if EXPORT else ("calendar", "regions", "stores", "promotions", "customers", "products")):
+        got = {r[0] for r in outputs[f"quarantine.{tbl.get(ds, ds)}"].select("source_file").collect()}
+        got = {g.split("/", 1)[-1] if g.startswith("TEST/") else g for g in got}
+        expect(got == planted.get(ds, set()), f"{ds}: quarantined rows differ from the answer key ({len(got)} vs {len(planted.get(ds, set()))})")
+    for ds in ("online_orders", "inventory_events"):
+        d = outputs[ds].groupBy("event_id").count().filter("count > 1").count()
+        expect(d == 0, f"{ds}: {d} repeated event_ids")
+    # dq_metrics: one row per table and rule; duplicates removed match the planted repeat rows
+    dq = table("logging.dq_metrics")
+    print("\ndq_metrics rows:", dq.count())
+    dq.groupBy("table_name").count().orderBy("table_name").show(20, False)
+    dq.filter("failure_pct > 0 OR records_failed > 0").orderBy("table_name", "kpi", "rule").show(200, False)
+    expect(dq.filter("records_checked < 0 OR records_failed < 0").count() == 0, "dq_metrics has negative counts")
+    if key:
+        rep = {"transactions": "txn_repeat_row", "returns": "ret_repeat_row"}
+        for t, code in rep.items():
+            want = sum(1 for r in key if r["defect_code"] == code)
+            got = dq.filter(f"table_name = '{t}' AND rule = 'exact_duplicate'").first()["records_failed"]
+            print(f"  {t}: exact duplicates removed {got}, planted {want}")
+            expect(want <= got <= want + 14, f"{t}: removed {got} duplicates, planted {want} (a few genuine repeats are expected)")
