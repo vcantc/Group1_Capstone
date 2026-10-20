@@ -42,3 +42,21 @@ publish("customers", "customers",
         comment=describe("Customer history (SCD2): one row per version, current row has __END_AT NULL.",
                          "one row per customer_id and version", "bronze MongoDB customers",
                          "Contains personal data (PII); see the governance script for masks and tags."))
+
+# ----------------------------------------------------------------------------- products
+PRODUCTS = {"product_id": "int", "product_brand": "text", "product_name": "text", "product_sku": "text",
+            "product_retail_price": "decimal(10,2)", "product_cost": "decimal(10,2)", "product_weight": "double",
+            "recyclable": "flag", "low_fat": "flag", "product_category": "text", "last_modified": "timestamp"}
+
+publish("products", "products",
+        lambda: typed(bronze_stream("products", [c for c in PRODUCTS if c != "product_category"], ("product_category",)), PRODUCTS),
+        list(PRODUCTS),
+        complete("product_id", "last_modified", "product_retail_price")
+        + accurate("price_positive", "product_retail_price > 0")
+        + complete("product_brand", "product_category", action=WARN)
+        + consistent("cost_not_above_price", "product_cost <= product_retail_price", WARN)
+        + accurate("weight_non_negative", "product_weight >= 0", WARN),
+        scd2={"keys": ["product_id"], "sequence": "last_modified"},
+        comment=describe("Product history (SCD2): one row per version, current row has __END_AT NULL.",
+                         "one row per product_id and version", "bronze MongoDB products",
+                         "recyclable and low_fat are BOOLEAN. Cost and margin columns are FINANCIAL."))
