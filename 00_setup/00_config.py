@@ -2,7 +2,7 @@
 # MAGIC %md
 # MAGIC # 00_config: shared Bronze settings
 # MAGIC Loaded by every notebook with `%run`. Defines names, reads secrets from the Key Vault backed scope and points Spark at ADLS. Creates nothing.
-# MAGIC Job parameters: `catalog`, `secret_scope`, `storage_account`, `landing_container`, `checkpoint_container`, `reference_container`.
+# MAGIC Job parameters: `catalog`, `secret_scope`, `storage_account`, `landing_container`, `reference_container`.
 
 # COMMAND ----------
 
@@ -10,7 +10,6 @@ dbutils.widgets.text("catalog", "capstone_db_ws", "Catalog")
 dbutils.widgets.text("secret_scope", "keyvault", "Key Vault backed secret scope")
 dbutils.widgets.text("storage_account", "", "ADLS storage account name")
 dbutils.widgets.text("landing_container", "landing", "Container with the CSV landing folders")
-dbutils.widgets.text("checkpoint_container", "checkpoints", "Container for streaming checkpoints")
 dbutils.widgets.text("reference_container", "reference", "Container with master_ids.json and the Mongo source files")
 
 CATALOG        = dbutils.widgets.get("catalog").strip()
@@ -49,7 +48,7 @@ def abfss(container, path=""):
 
 
 LANDING    = abfss(dbutils.widgets.get("landing_container").strip())
-CHECKPOINT = abfss(dbutils.widgets.get("checkpoint_container").strip())
+CHECKPOINT = f"/Volumes/{CATALOG}/{BRONZE}/checkpoints"   # managed Volume, created by 01_create_schemas
 REFERENCE  = abfss(dbutils.widgets.get("reference_container").strip())
 
 
