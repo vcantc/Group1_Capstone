@@ -131,3 +131,116 @@ def scd2_dim(history, key_name, id_col, columns, **unknown):
     out = h.select(key(id_col, "__START_AT").alias(key_name), *columns, "effective_from", "effective_to", "is_current")
     return with_unknown(out, key_name, **unknown)
 
+
+# ----------------------------------------------------------------------------- facts
+FACT_SALES_COLS = ["sales_key", "sales_channel", "sale_type", "date_key", "sale_ts", "customer_key", "product_key",
+                   "store_key", "region_key", "promotion_key", "checkout_type", "txn_id", "order_id", "event_id",
+                   "quantity", "unit_price", "unit_cost", "gross_sales", "discount_amount", "net_sales", "cost_amount",
+                   "profit"]
+
+
+def _finish_sales(df):
+    """Adds net_sales and profit (from the rounded parts, so the row identities hold exactly) and orders the columns."""
+    return (df.withColumn("net_sales", money(F.col("gross_sales") - F.col("discount_amount")))
+              .withColumn("profit", money(F.col("net_sales") - F.col("cost_amount")))
+              .select(*FACT_SALES_COLS))
+
+
+def with_store_region(df, date_col, stores, regions):
+    """store_key, region_key and _region (sales_region) of the store and region versions valid on date_col."""
+    df = as_of(df, stores, "store_id", date_col, {"store_key": "store_key", "region_id": "_region_id"})
+    return as_of(df, regions, "_region_id", date_col, {"region_key": "region_key", "sales_region": "_region"}, dim_id="region_id")
+
+
+def best_promotion(lines, promotions):
+    """Per _line_id the applicable promotion with the highest discount_pct (lowest promotion_id on a tie).
+
+    A promotion applies when its version is valid on _date, _date is within its start and end dates, _brand is its brand
+    and its region is NULL (all regions) or _region. lines needs _line_id, _date, _brand and _region."""
+    p = promotions.where(F.col("promotion_id").isNotNull()).select(
+        F.col("promotion_key").alias("_p_key"), F.col("promotion_id").alias("_p_id"), F.col("discount_pct").alias("_p_pct"),
+        F.col("start_date").alias("_p_start"), F.col("end_date").alias("_p_end"), F.col("product_brand").alias("_p_brand"),
+        F.col("sales_region").alias("_p_region"), F.col("effective_from").alias("_p_from"), F.col("effective_to").alias("_p_to"))
+    applies = ((F.col("_brand") == F.col("_p_brand")) & F.col("_date").between(F.col("_p_start"), F.col("_p_end"))
+               & (F.col("_date") >= F.col("_p_from")) & (F.col("_date") < F.col("_p_to"))
+               & (F.col("_p_region").isNull() | (F.col("_p_region") == F.col("_region"))))
+    best = Window.partitionBy("_line_id").orderBy(F.col("_p_pct").desc(), F.col("_p_id"))
+    return (lines.select("_line_id", "_date", "_brand", "_region").join(F.broadcast(p), applies)
+                 .withColumn("_rn", F.row_number().over(best)).filter("_rn = 1")
+                 .select("_line_id", F.col("_p_key").alias("promotion_key"), F.col("_p_pct").alias("discount_pct")))
+
+
+def store_sales(transactions, products, stores, regions, customers, promotions):
+    """silver.transactions as fact_sales rows. Price and cost are the product version valid on the sale date."""
+    d = "transaction_date"
+    t = as_of(transactions, products, "product_id", d,
+              {"product_key": "product_key", "retail_price": "unit_price", "unit_cost": "unit_cost", "product_brand": "_brand"})
+    t = with_store_region(t, d, stores, regions)
+    t = as_of(t, customers, "customer_id", d, {"customer_key": "customer_key"})
+    t = t.withColumn("_line_id", F.col("txn_id")).withColumn("_date", F.col(d))
+    t = t.join(best_promotion(t, promotions), "_line_id", "left")
+    t = (t.withColumn("gross_sales", money(F.col("quantity") * F.col("unit_price")))
+          .withColumn("discount_amount", money(F.coalesce(F.col("gross_sales") * F.col("discount_pct") / 100, F.lit(0))))
+          .withColumn("cost_amount", money(F.col("quantity") * F.col("unit_cost")))
+          .withColumn("sales_key", key(F.lit("STORE"), F.col("txn_id")))
+          .withColumn("sales_channel", F.lit("STORE")).withColumn("sale_type", F.lit("SALE"))
+          .withColumn("date_key", date_key(d)).withColumn("sale_ts", F.col(d).cast("timestamp"))
+          .withColumn("order_id", F.lit(None).cast("string")).withColumn("event_id", F.lit(None).cast("string")))
+    return _finish_sales(t)
+
+
+def _online_lines(orders, products, stores, regions, customers):
+    """Online order events with product, store, region and customer keys (shared by fact_sales and fact_online_orders)."""
+    o = as_of(orders, products, "product_id", "event_date", {"product_key": "product_key", "unit_cost": "unit_cost"})
+    o = with_store_region(o, "event_date", stores, regions)
+    return as_of(o, customers, "customer_id", "event_date", {"customer_key": "customer_key"})
+
+
+def online_sales(orders, products, stores, regions, customers):
+    """silver.online_orders as fact_sales rows; an ORDER_CANCELLED line is the same line with a negative quantity."""
+    o = _online_lines(orders, products, stores, regions, customers)
+    sign = F.when(F.col("event_type") == "ORDER_CANCELLED", F.lit(-1)).otherwise(F.lit(1))
+    o = (o.withColumn("quantity", (F.col("quantity") * sign).cast("int"))
+          .withColumn("gross_sales", money(F.col("quantity") * F.col("unit_price")))
+          .withColumn("discount_amount", money(F.coalesce(F.col("discount_amount"), F.lit(0)) * sign))
+          .withColumn("cost_amount", money(F.col("quantity") * F.col("unit_cost")))
+          .withColumn("sales_key", key(F.lit("ONLINE"), F.col("event_id")))
+          .withColumn("sales_channel", F.lit("ONLINE")).withColumn("sale_type", F.col("event_type"))
+          .withColumn("date_key", date_key("event_date")).withColumn("sale_ts", F.col("event_timestamp"))
+          .withColumn("promotion_key", F.lit(None).cast("bigint"))
+          .withColumn("checkout_type", F.lit(None).cast("string")).withColumn("txn_id", F.lit(None).cast("string")))
+    return _finish_sales(o)
+
+
+def fact_sales(transactions, orders, products, stores, regions, customers, promotions):
+    """One row per product line sold, from either a store receipt or an online order event."""
+    return (store_sales(transactions, products, stores, regions, customers, promotions)
+            .unionByName(online_sales(orders, products, stores, regions, customers)))
+
+
+def fact_returns(returns, products, stores, regions):
+    r = as_of(returns, products, "product_id", "return_date",
+              {"product_key": "product_key", "retail_price": "_price", "unit_cost": "_cost"})
+    r = with_store_region(r, "return_date", stores, regions)
+    return r.select(key("return_id").alias("return_key"), date_key("return_date").alias("date_key"), "product_key",
+                    "store_key", "region_key", "quantity", "return_reason",
+                    money(F.col("quantity") * F.col("_price")).alias("return_value"),
+                    money(F.col("quantity") * F.col("_cost")).alias("return_cost"))
+
+
+def fact_online_orders(orders, products, stores, regions, customers):
+    """Order event lines for the real-time dashboard (quantity and amounts as sent; is_cancelled tells the sign)."""
+    o = _online_lines(orders, products, stores, regions, customers)
+    return o.select(key("event_id").alias("order_event_key"), "event_id", "order_id", "event_type",
+                    (F.col("event_type") == "ORDER_CANCELLED").alias("is_cancelled"),
+                    F.col("event_timestamp").alias("event_ts"), F.date_trunc("minute", "event_timestamp").alias("event_minute"),
+                    date_key("event_date").alias("date_key"), "customer_key", "product_key", "store_key", "region_key",
+                    "quantity", "unit_price", "discount_amount", "order_amount", "payment_method")
+
+
+def fact_inventory_events(events, products, stores):
+    e = as_of(events, products, "product_id", "event_date", {"product_key": "product_key"})
+    e = as_of(e, stores, "store_id", "event_date", {"store_key": "store_key"})
+    return e.select(key("event_id").alias("inventory_event_key"), "event_id", F.col("event_timestamp").alias("event_ts"),
+                    date_key("event_date").alias("date_key"), "store_key", "product_key", "event_type",
+                    "quantity_change", "reason_code")
