@@ -215,3 +215,11 @@ A materialized view (the one place Silver needs a full recomputation) with one r
 - The watermark uses the event time capped at the Kafka arrival time, so one event stamped in the future cannot move it ahead.
 - Messages without an `event_id` are keyed by Kafka partition and offset, so they are never merged with each other.
 - An event is **late** when it reaches Kafka more than 15 minutes after its event time.
+
+## Verifying data quality
+
+Compare what Silver rejected or flagged with the planted defects:
+- **Batch and Mongo:** `synth_out/answer_key/injected_defects.csv`
+- **Kafka:** `logging.kafka_answer_key`
+
+Rejected rows are in `quarantine.<table>` (`reasons`), warnings in `silver.<table>.dq_flags`, counts per rule in `logging.dq_metrics`.
