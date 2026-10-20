@@ -91,5 +91,5 @@ for topic in TOPICS:
 
 # COMMAND ----------
 
-document_table("online_orders", "Online order events from Kafka, payload parsed and raw message kept.", "one row per Kafka message", "KAFKA")
-document_table("store_inventory_events", "Store inventory events from Kafka, payload parsed and raw message kept.", "one row per Kafka message", "KAFKA")
+document_table("online_orders", "Online order events from Kafka, raw message kept; the payload is parsed in Silver.", "one row per Kafka message", "KAFKA")
+document_table("store_inventory_events", "Store inventory events from Kafka, raw message kept; the payload is parsed in Silver.", "one row per Kafka message", "KAFKA")
