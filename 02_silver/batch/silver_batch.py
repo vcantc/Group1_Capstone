@@ -84,3 +84,26 @@ publish("transactions", "transactions", transactions, ["txn_id", *TXN, "checkout
         with_file=True,
         comment=describe("Historical in-store sales lines.", "one row per store sales line (txn_id)",
                          "bronze transactions CSV (ADLS)", "Online orders are in silver.online_orders."))
+
+# ----------------------------------------------------------------------------- returns
+RETURNS = {"return_date": "date", "product_id": "int", "store_id": "int", "quantity": "int", "return_reason": "text"}
+
+
+def returns():
+    return typed(bronze_stream("returns", list(RETURNS)), RETURNS).withColumnRenamed("return_reason", "return_reason_raw") \
+        .withColumn("return_id", F.sha2(F.concat_ws("|", *[F.coalesce(F.col(f"_raw_{c}"), F.lit("")) for c in RETURNS]), 256))
+
+
+# an unknown or blank reason is stored as UNKNOWN
+reason = F.when(F.upper("return_reason_raw").isin(*RETURN_REASONS), F.upper("return_reason_raw")).otherwise("UNKNOWN").alias("return_reason")
+publish("returns", "returns", returns, ["return_id", "return_date", "product_id", "store_id", "quantity", reason],
+        complete("return_date", "product_id", "store_id", "quantity")
+        + accurate("date_not_in_future", "return_date <= current_date()")
+        + accurate("quantity_positive", "quantity > 0")
+        + valid("no_rescued_data", "_rescued_data IS NULL")
+        + complete("return_reason_raw", action=WARN)
+        + valid("reason_known", f"upper(return_reason_raw) IN ({sql_list(RETURN_REASONS)})", WARN),
+        refs={"product_id": ("products", "product_id"), "store_id": ("stores", "store_id")},
+        with_file=True,
+        comment=describe("Returned items by store and day.", "one row per return line (return_id)", "bronze returns CSV",
+                         "return_reason is UPPER case; blank or unknown reasons are stored as UNKNOWN."))
