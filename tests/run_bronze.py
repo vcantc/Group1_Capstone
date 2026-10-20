@@ -219,3 +219,70 @@ def run_notebook(path, params, ns=None, secret_keys=None):
         exec(compile(code, path, "exec"), ns)
     return ns
 
+
+# ------------------------------------------------------------ fake MongoDB Atlas
+from mongomock.collection import BulkOperationBuilder  # mongomock is older than pymongo: ignore the newer 'sort' argument
+_add_replace = BulkOperationBuilder.add_replace
+BulkOperationBuilder.add_replace = lambda self, selector, replacement, upsert=False, collation=None, hint=None, **kw: _add_replace(self, selector, replacement, upsert, collation, hint)
+MONGO = mongomock.MongoClient()
+pymongo.MongoClient = lambda *a, **k: (setattr(pymongo, "last_mongo_uri", a[0]), MONGO)[1]
+
+
+def count(table):
+    return spark.table(f"spark_catalog.bronze.bronze_{table}").count()
+
+
+def stage_landing(dataset, files):
+    d = f"{STORE}/landing/{dataset}"
+    os.makedirs(d, exist_ok=True)
+    for f in files:
+        shutil.copy(f, d)
+
+
+def header(f):
+    return open(f, encoding="utf-8").readline().strip()
+
+
+B = f"{SYN}/batch"
+csvs = {"transactions": sorted(glob.glob(f"{B}/transactions/*.csv") + glob.glob(f"{B}/special/*.csv")),
+        "returns": sorted(glob.glob(f"{B}/returns/*.csv"))}
+for ds, name in (("calendar", "Calendar"), ("regions", "Regions"), ("stores", "Stores"), ("promotions", "Promotions")):
+    csvs[ds] = [f"{B}/reference/MavenMarket_{name}.csv", f"{B}/reference_changes/MavenMarket_{name}_changes.csv"]
+for f in glob.glob(f"{SYN}/mongo/*.ndjson") + [f"{SYN}/kafka/master_ids.json"]:
+    shutil.copy(f, f"{STORE}/reference")
+P = {"landing_container": "landing", "reference_container": "reference"}
+
+# ---------------------------------------------------------------- 1. setup
+print("== 01_create_schemas")
+try:
+    run_notebook(f"{SETUP_DIR}/01_create_schemas.py", P, secret_keys=["mongo-host"])
+    expect(False, "setup should fail when secrets are missing")
+except RuntimeError as e:
+    expect("Secrets missing" in str(e) and "access-key" in str(e), f"unexpected setup error {e}")
+    print("  missing secrets detected:", str(e)[:90])
+run_notebook(f"{SETUP_DIR}/01_create_schemas.py", P)
+schemas = {r[0] for r in spark.sql("SHOW SCHEMAS IN spark_catalog").collect()}
+expect({"bronze", "silver", "gold", "quarantine", "logging"} <= schemas, f"schemas missing: {schemas}")
+
+# ---------------------------------------------------------------- 2. CSV (round 1: base-header files; round 2: new columns; round 3: rerun)
+print("== csv auto loader")
+from collections import Counter
+base_header = {ds: Counter(header(f) for f in fs).most_common(1)[0][0] for ds, fs in csvs.items()}
+for ds, fs in csvs.items():
+    stage_landing(ds, [f for f in fs if header(f) == base_header[ds]])
+CSV_NB = f"{BRONZE_DIR}/csv_adls/01_csv_autoloader_ingest.py"
+run_notebook(CSV_NB, P)
+round1 = {ds: count(ds) for ds in csvs}
+print("  round 1:", round1)
+for ds, fs in csvs.items():
+    stage_landing(ds, [f for f in fs if header(f) != base_header[ds]])
+run_notebook(CSV_NB, P)
+round2 = {ds: count(ds) for ds in csvs}
+print("  round 2:", round2)
+run_notebook(CSV_NB, P)
+round3 = {ds: count(ds) for ds in csvs}
+expect(round3 == round2, f"CSV rerun added rows: {round2} -> {round3}")
+expect(round2["transactions"] > round1["transactions"], "new-column files were not loaded")
+cols = spark.table("spark_catalog.bronze.bronze_transactions").columns
+expect({"qty", "channel", "_rescued_data", "_ingested_at", "_source_file", "_source_system", "_batch_id"} <= set(cols), f"transactions columns {cols}")
+expect(spark.table("spark_catalog.bronze.bronze_transactions").where("_source_file NOT LIKE '%.csv'").count() == 0, "bad _source_file")
