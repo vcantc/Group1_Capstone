@@ -36,7 +36,7 @@ The notebooks are Databricks source files (`.py` with `# Databricks notebook sou
 | What | Details |
 |---|---|
 | Unity Catalog catalog | default `capstone_db_ws` (one per environment) |
-| ADLS Gen2 storage account | containers `landing`, `checkpoints`, `reference` |
+| ADLS Gen2 storage account | containers `landing` and `reference` |
 | Key Vault backed secret scope | default name `keyvault` |
 | MongoDB Atlas | database `maven_db`, collections `customers` and `products` |
 | Confluent Cloud | topics `online_orders` and `store_inventory_events` |
@@ -61,8 +61,9 @@ Every notebook runs `00_config`, which reads these widgets:
 | `secret_scope` | `keyvault` | Key Vault backed scope |
 | `storage_account` | *(required)* | ADLS account name |
 | `landing_container` | `landing` | CSV landing folders |
-| `checkpoint_container` | `checkpoints` | streaming checkpoints and Auto Loader schemas |
 | `reference_container` | `reference` | `master_ids.json` and the Mongo source files |
+
+Streaming checkpoints and Auto Loader schemas are kept in the managed Volume `/Volumes/<catalog>/bronze/checkpoints`, which `01_create_schemas` creates.
 
 ## Schemas
 
@@ -74,7 +75,9 @@ Created by `01_create_schemas`:
 | `silver` | cleaned, typed and deduplicated data |
 | `gold` | business-ready facts, dimensions and KPIs |
 | `quarantine` | rows rejected by Silver rules, one table per Silver table (engineers only) |
-| `logging` | `bronze_ingestion_log`, `kafka_ingest_runs`, `kafka_answer_key` |
+| `logging` | `bronze_ingestion_log`, `kafka_health`, `kafka_answer_key` |
+
+`01_create_schemas` also creates the Volume `bronze.checkpoints`.
 
 ## Synthetic data
 
@@ -132,7 +135,7 @@ All Bronze tables are append only. Values are kept as strings, and the raw data 
 **Kafka ingest:**
 - Messages are stored exactly as they arrived. Malformed JSON is kept, not dropped.
 - `failOnDataLoss` is on, so expired offsets fail the run instead of being skipped silently.
-- Throughput and lag for each run go to `logging.kafka_ingest_runs`.
+- Each run writes one row per topic to `logging.kafka_health`: throughput, lag, last event time, seconds since the last event and the number of quarantined events (0 until Silver has run).
 
 **Logging:** every run writes one row per dataset to `logging.bronze_ingestion_log`, with rows before, after and added, the status and any error message.
 
