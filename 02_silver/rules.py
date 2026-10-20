@@ -72,3 +72,28 @@ def bronze_stream(dataset, columns, optional=(), key=None):
     s = b.select(*raw, text(b, "_rescued_data", True).alias("_rescued_data"), source.alias("_source"),
                  F.to_json(F.struct(*[text(b, c, c in optional).alias(c) for c in names])).alias("_raw_record"), F.col("_ingested_at"))
     return s.dropDuplicates([f"_raw_{c}" for c in (key or names)])
+
+
+# ----------------------------------------------------------------------------- rule builders (one per quality KPI)
+def complete(*cols, action=QUARANTINE):
+    return [(action, "completeness", c, f"{c} IS NOT NULL") for c in cols]
+
+
+def _kpi(kpi):
+    return lambda name, cond, action=QUARANTINE: [(action, kpi, name, cond)]
+
+
+valid, accurate, consistent = _kpi("validity"), _kpi("accuracy"), _kpi("consistency")
+
+
+def known_flag(df, key, ref_df, ref_key, flag):
+    """Adds a boolean column `flag`: does df[key] exist in ref_df[ref_key]?"""
+    k, h = f"_k_{flag}", f"_h_{flag}"
+    keys = ref_df.select(F.col(ref_key).alias(k)).where(F.col(k).isNotNull()).groupBy(k).agg(F.max(F.lit(True)).alias(h))
+    return df.join(F.broadcast(keys), F.col(key) == F.col(k), "left").withColumn(flag, F.coalesce(F.col(h), F.lit(False)))
+
+
+def failed(rules):
+    """Array of 'kpi:name' for every rule a row fails."""
+    checks = [F.when(~F.coalesce(F.expr(cond), F.lit(True)), F.lit(f"{kpi}:{name}")) for _, kpi, name, cond in rules]
+    return F.filter(F.array(*checks) if checks else F.array().cast("array<string>"), lambda x: x.isNotNull())
