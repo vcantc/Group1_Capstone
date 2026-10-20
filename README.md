@@ -124,6 +124,7 @@ What the data contains:
 6. **Gold:** run the `gold_batch` pipeline, then the `gold_realtime` pipeline (it joins to the dimensions of `gold_batch`).
 7. **Governance and tests:** run `03_gold/01_gold_governance`, then `03_gold/02_gold_tests`.
 
+
 Each ingestion notebook is idempotent: a rerun adds 0 rows.
 
 ## Bronze
@@ -281,6 +282,8 @@ The end-to-end run emulates AUTO CDC (not in the open-source engine) with a wind
 5. Customer-attributed sales exclude rows with an unknown customer.
 6. Rules that compare rows or tables (return before sale, return larger than sold, overlapping promotions, duplicate SKU) are not in Silver; they are reported as warnings by `02_gold_tests` (section E).
 7. Exact-duplicate removal keeps state per distinct record (fine at this scale; Kafka uses a watermark).
+8. `00_config` sets the ADLS account key on the Spark session. Serverless compute does not allow this setting (`CONFIG_NOT_AVAILABLE`), so the notebooks need classic compute until the landing container is reached through a Unity Catalog external location.
+
 
 ## Contributing
 
