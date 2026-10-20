@@ -43,3 +43,47 @@ tests/run_real.py                 end-to-end test on the open-source pipeline en
 requirements-dev.txt              pytest and pyspark for the unit tests
 
 The notebooks are Databricks source files (`.py` with `# Databricks notebook source`), so they open as notebooks in a Databricks Git folder.
+
+## Prerequisites
+
+| What | Details |
+|---|---|
+| Unity Catalog catalog | default `capstone_db_ws` (one per environment) |
+| ADLS Gen2 storage account | containers `landing`, `reference` |
+| Key Vault backed secret scope | default name `keyvault` |
+| MongoDB Atlas | database `maven_db`, collections `customers` and `products` |
+| Confluent Cloud | topics `online_orders` and `store_inventory_events` |
+
+The secret scope must contain all of these secrets. `01_create_schemas` checks for them and stops if one is missing.
+
+| Secret | Used for |
+|---|---|
+| `access-key` | ADLS account key, set only on the Spark session |
+| `Mongo-host`, `Mongo-user`, `Mongo-password` | MongoDB Atlas (`mongodb+srv`, TLS) |
+| `confluent-bootstrap`, `confluent-api-key`, `confluent-api-secret` | Confluent Kafka (SASL_SSL) |
+
+No credentials are stored in this repository.
+
+## Job parameters
+
+Every notebook runs `00_config`, which reads these widgets:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `catalog` | `capstone_db_ws` | target catalog |
+| `secret_scope` | `keyvault` | Key Vault backed scope |
+| `storage_account` | *(required)* | ADLS account name |
+| `landing_container` | `landing` | CSV landing folders |
+| `reference_container` | `reference` | `master_ids.json` and the Mongo source files |
+
+## Schemas
+
+Created by `01_create_schemas`:
+
+| Schema | Contents |
+|---|---|
+| `bronze` | raw data from all sources, plus ingestion metadata |
+| `silver` | cleaned, typed and deduplicated data |
+| `gold` | business-ready facts, dimensions and KPIs |
+| `quarantine` | rows rejected by Silver rules, one table per Silver table (engineers only) |
+| `logging` | `bronze_ingestion_log`, `kafka_health`, `kafka_answer_key`, `dq_metrics`, `gold_test_results` |
