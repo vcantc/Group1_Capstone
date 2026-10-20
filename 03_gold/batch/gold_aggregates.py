@@ -95,3 +95,10 @@ def agg_customer_summary():
 def agg_loyalty_mix():
     return T.agg_loyalty_mix(dlt.read("customer_stats"))
 
+
+# ----------------------------------------------------------------------------- metric definitions
+@dlt.table(name="metric_definitions", table_properties=GOLD_PROPS,
+           comment=describe("The one business definition of every KPI; dashboards and tests use these.", "one row per metric",
+                            "model.METRICS"))
+def metric_definitions():
+    return T.metric_definitions(spark())
