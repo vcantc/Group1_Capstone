@@ -1,7 +1,7 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # 01_create_schemas: project foundation (first task of the job)
-# MAGIC Checks the Key Vault secrets and the ADLS containers, then creates the schemas, the checkpoint Volume and the ingestion log. Safe to run again.
+# MAGIC Checks the Key Vault secrets and the ADLS containers, then creates the schemas, the Volumes and the ingestion log. Safe to run again.
 
 # COMMAND ----------
 
@@ -22,7 +22,7 @@ available = {s.key.lower() for s in dbutils.secrets.list(SECRET_SCOPE)}
 missing = [n for n in SECRET_NAMES if n.lower() not in available]
 if missing:
     raise RuntimeError(f"Secrets missing in scope '{SECRET_SCOPE}': {missing}")
-for place in (LANDING, REFERENCE):
+for place in (LANDING,):
     dbutils.fs.ls(place)
 
 for schema, comment in SCHEMAS.items():
@@ -30,6 +30,8 @@ for schema, comment in SCHEMAS.items():
 
 # Streaming and Auto Loader checkpoints live in a managed Unity Catalog Volume (path = CHECKPOINT in 00_config)
 spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.{BRONZE}.checkpoints COMMENT 'Streaming and Auto Loader checkpoints'")
+# Source-simulator files (master_ids.json, Mongo .ndjson) are uploaded here by hand (path = REFERENCE in 00_config)
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.{BRONZE}.reference COMMENT 'master_ids.json and the Mongo source files'")
 
 spark.sql(f"""
 CREATE TABLE IF NOT EXISTS {INGESTION_LOG_TABLE} (
