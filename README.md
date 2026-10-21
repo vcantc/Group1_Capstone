@@ -39,7 +39,7 @@ An Azure Databricks lakehouse for the Maven Market retail dataset. Data arrives 
   persona_tests.sql               queries to run as each persona (evidence)
 tests/unit/                       pytest unit tests (Silver rules, Gold model), run locally and in CI
 tests/run_real.py                 end-to-end test on the open-source pipeline engine (see Testing)
-.github/workflows/ci.yml          unit tests on every pull request
+.github/workflows/ci.yml          unit tests on pull requests and pushes to dev and main
 requirements-dev.txt              pytest and pyspark for the unit tests
 ```
 
@@ -270,7 +270,9 @@ The end-to-end run emulates AUTO CDC (not in the open-source engine) with a wind
 
 ## CI/CD
 
-`.github/workflows/ci.yml` runs the unit tests on every pull request to `dev` or `main`. A commented `deploy-dev` job shows the Declarative Automation Bundle deploy; it needs `DATABRICKS_HOST` and `DATABRICKS_TOKEN` as GitHub secrets and a `databricks.yml`.
+`.github/workflows/ci.yml` runs the unit tests (`pytest tests/unit`, Java 17, Python 3.11) on every pull request to `development` or `main`, and on every push to `development` or `main`. It runs entirely on GitHub and needs no secrets.
+
+Delivery to Databricks is a Git folder, not a deploy: `/Workspace/Shared/Group1_Capstone` is a Databricks Git folder on branch `development`. After a pull request is merged, open the folder and use **Pull** (the branch menu) to bring the workspace code up to date. The notebooks and pipelines that read their code from this folder run the merged code after the pull.
 
 ## Known limitations
 
