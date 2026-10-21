@@ -1,4 +1,4 @@
-"""Silver, part 2 (same pipeline as silver_batch.py and silver_kafka.py): MongoDB datasets customers and products.
+"""Silver batch pipeline, part 2 (same pipeline as silver_batch.py): MongoDB datasets customers and products.
 
 Both are SCD Type 2 tables (AUTO CDC, sequenced by last_modified): one row per document version with __START_AT / __END_AT.
 """
