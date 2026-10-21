@@ -272,7 +272,7 @@ The end-to-end run emulates AUTO CDC (not in the open-source engine) with a wind
 
 `.github/workflows/ci.yml` runs the unit tests (`pytest tests/unit`, Java 17, Python 3.11) on every pull request to `development` or `main`, and on every push to `development` or `main`. It runs entirely on GitHub and needs no secrets.
 
-Delivery to Databricks is a Git folder, not a deploy: `/Workspace/Shared/Group1_Capstone` is a Databricks Git folder on branch `development`. After a pull request is merged, open the folder and use **Pull** (the branch menu) to bring the workspace code up to date. The notebooks and pipelines that read their code from this folder run the merged code after the pull.
+Delivery to Databricks is a Git folder, not a deploy: `/Workspace/Shared/Group1_Capstone` is a Databricks Git folder on branch `development`. After the tests pass on a push to `development`, the `update-shared-folder` job runs `databricks repos update` to pull the merged code into it. It needs the repository secrets `DATABRICKS_HOST` and `DATABRICKS_TOKEN` (a personal access token with the `workspace` scope); without them the job fails and the folder can still be updated by hand with **Pull**. The notebooks and pipelines that read their code from this folder run the merged code after the update.
 
 ## Known limitations
 

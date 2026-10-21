@@ -23,3 +23,16 @@ jobs:
           python-version: "3.11"
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest tests/unit
+
+  # Pulls the merged code into the shared Databricks Git folder. Needs the repository secrets
+  # DATABRICKS_HOST and DATABRICKS_TOKEN (a personal access token with the workspace scope).
+  update-shared-folder:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development'
+    runs-on: ubuntu-latest
+    env:
+      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+    steps:
+      - uses: databricks/setup-cli@main
+      - run: databricks repos update /Workspace/Shared/Group1_Capstone --branch development
