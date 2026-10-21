@@ -17,7 +17,7 @@ except NameError:
 
 from pyspark.sql import functions as F
 
-from rules import WARN, accurate, bronze_stream, complete, consistent, describe, publish, publish_metrics, sql_list, typed, valid
+from rules import WARN, accurate, bronze_stream, complete, consistent, describe, publish, sql_list, typed, valid
 
 SALES_REGIONS = ("Canada West", "Central West", "Mexico Central", "Mexico South", "Mexico West", "North West", "South West")
 RETURN_REASONS = ("DAMAGED", "EXPIRED", "QUALITY", "WRONG_ITEM", "CHANGED_MIND")
