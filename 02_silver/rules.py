@@ -2,18 +2,26 @@
 
 Silver = quality check, quarantine, cleaning and typing only. Every table is a streaming table with a twin quarantine table.
 A rule is (action, kpi, name, SQL condition that is TRUE for a good row). A missing value (NULL result) passes: completeness rules catch it.
-  quarantine  row goes to quarantine.<table>, not to silver
-  warn        row is kept, the rule is listed in dq_flags
-  fail        the update stops (Bronze must provide _ingested_at)
+  quarantine  built-in expectation ON VIOLATION DROP ROW; the row is also kept in quarantine.<table> with its reasons
+  warn        built-in expectation (row kept, violation counted); the rule is listed in dq_flags
+  fail        reserved: expect_all_or_fail (only the Bronze lineage check uses it, Bronze must provide _ingested_at)
 Exact duplicates are the only rows removed silently. Dimension datasets (scd2=...) are SCD Type 2 AUTO CDC targets:
-one row per version with __START_AT and __END_AT (NULL while current). Counts per rule: logging.dq_metrics.
+one row per version with __START_AT and __END_AT (NULL while current).
+Flow per dataset: Bronze strings -> <n>_typed (trim, type, rule helper columns) -> <n>_checked (expectations drop bad rows)
+-> silver.<n> (clean columns, SCD2 for dimensions); quarantine.<n> keeps the rows that failed.
+Silver runs as two pipelines (batch: CSV + Mongo, streaming: Kafka). Each one also publishes its own metrics table
+logging.dq_metrics_<pipeline> (publish_metrics below); the view logging.dq_metrics puts the two together.
 """
+from functools import reduce
+
 import dlt
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
 QUARANTINE, WARN = "quarantine", "warn"
-REGISTRY = {}   # silver table -> {"bronze": dataset, "rules": [...]}, read by logging.dq_metrics
+REGISTRY = {}   # silver table -> {"bronze": dataset, "rules": [...]} for the tables of THIS pipeline, read by publish_metrics()
+LOCAL = set()   # names published by this pipeline: read with dlt.read; any other Silver table is read by its full name
+METRIC_COLUMNS = ["table_name", "kpi", "rule", "action", "records_checked", "records_failed", "failure_pct", "run_ts"]
 
 
 def spark():
@@ -23,6 +31,16 @@ def spark():
 def bronze_name(dataset):
     """Pipeline configuration `source_catalog` is required (no default): DEV, TEST and PROD use different catalogs."""
     return f"{spark().conf.get('source_catalog')}.bronze.bronze_{dataset}"
+
+
+def silver_ref(table):
+    """Static DataFrame of silver.<table> for a referential check.
+
+    Parameters: table (str), name of a Silver table. Returns: DataFrame. A table of this pipeline is read with dlt.read
+    (dependency tracked); a table of the other pipeline (streaming checks batch dimensions) is read by its full name."""
+    if table in LOCAL:
+        return dlt.read(table)
+    return spark().read.table(f"{spark().conf.get('source_catalog')}.silver.{table}")
 
 
 # ----------------------------------------------------------------------------- typing (a bad value becomes NULL)
@@ -99,33 +117,54 @@ def failed(rules):
     return F.filter(F.array(*checks) if checks else F.array().cast("array<string>"), lambda x: x.isNotNull())
 
 
-def publish(name, bronze, df, columns, rules, comment, refs=None, with_file=False, scd2=None):
-    """Registers streaming tables silver.<name> and quarantine.<name>.
+def expectations(rules, action):
+    """{expectation name: SQL condition} for the rules with this action. A NULL result passes, like in failed()."""
+    return {f"{kpi}_{name}": f"coalesce({cond}, true)" for a, kpi, name, cond in rules if a == action}
 
+
+def expect(decorator, rules):
+    """Applies a dlt expectation decorator (expect_all, expect_all_or_drop ...) only when there are rules (an empty set is not allowed)."""
+    return decorator(rules) if rules else (lambda f: f)
+
+
+def publish(name, bronze, df, columns, rules, comment, refs=None, with_file=False, scd2=None):
+    """Registers the datasets of one Silver table: <n>_typed, <n>_checked (temporary), silver.<n>, quarantine.<n>.
+
+    name     Silver table name
+    bronze   Bronze dataset it is read from (used by the metrics)
     df       function -> DataFrame from bronze_stream() with typed columns
     columns  final business columns, names or expressions (ingestion_ts and dq_flags, plus source_file if with_file, are appended)
+    rules    list of (action, kpi, name, condition); refs adds referential-integrity rules
     refs     {column: (silver table, key[, action])} referential-integrity checks against another Silver table
-    scd2     {"keys": [...], "sequence": column}: silver.<name> becomes an AUTO CDC SCD2 table fed by the view <name>_clean"""
+    scd2     {"keys": [...], "sequence": column}: silver.<n> becomes an AUTO CDC SCD2 table fed by the view <n>_clean
+    Returns nothing."""
     refs = refs or {}
     rules = list(rules) + [(r[2] if len(r) > 2 else QUARANTINE, "referential_integrity", c, f"{c} IS NULL OR _ref_{c}")
                            for c, r in refs.items()]
     REGISTRY[name] = {"bronze": bronze, "rules": rules}
+    LOCAL.add(name)
     q_rules = [r for r in rules if r[0] == QUARANTINE]
     w_rules = [r for r in rules if r[0] == WARN]
 
-    def checked():
+    @dlt.view(name=f"{name}_typed")
+    def _typed():   # typed rows + helper columns the rules need (_ref_*, _rescued_data ...) + the failed and warned rule names
         d = df()
         for col, (table, key, *_) in refs.items():
-            d = known_flag(d, col, dlt.read(table), key, f"_ref_{col}")
+            d = known_flag(d, col, silver_ref(table), key, f"_ref_{col}")
         return d.withColumn("_failed", failed(q_rules)).withColumn("_warned", failed(w_rules))
 
+    @dlt.table(name=f"{name}_checked", temporary=True, comment="Rows that passed the quarantine rules (not published).")
+    @expect(dlt.expect_all_or_drop, expectations(rules, QUARANTINE))
+    @expect(dlt.expect_all, expectations(rules, WARN))
+    def _checked():   # the expectations live here: the pipeline UI and event log count every violation per rule
+        return dlt.read_stream(f"{name}_typed")
+
     def clean():
-        d = checked().filter(F.size("_failed") == 0)
         flags = F.when(F.size("_warned") > 0, F.concat_ws(",", "_warned"))
         meta = [F.col("_ingested_at").alias("ingestion_ts"), flags.alias("dq_flags")]
         if with_file:
             meta.insert(0, F.col("_source").alias("source_file"))
-        return d.select(*columns, *meta)
+        return dlt.read_stream(f"{name}_checked").select(*columns, *meta)
 
     lineage = {f"{name}_bronze_lineage": "ingestion_ts IS NOT NULL"}
     props = {"quality": "silver"}
@@ -140,7 +179,7 @@ def publish(name, bronze, df, columns, rules, comment, refs=None, with_file=Fals
     @dlt.table(name=f"quarantine.{name}", table_properties={"quality": "quarantine"},
                comment=f"Rows rejected from silver.{name} with the failed rules and the raw record. Engineers only.")
     def _quarantine():
-        return (checked().filter(F.size("_failed") > 0)
+        return (dlt.read_stream(f"{name}_typed").filter(F.size("_failed") > 0)
                 .select(F.lit(name).alias("dataset"), F.col("_failed").alias("reasons"), F.col("_raw_record").alias("raw_record"),
                         F.col("_source").alias("source_file"), F.col("_ingested_at").alias("ingestion_ts")))
 
@@ -148,3 +187,40 @@ def publish(name, bronze, df, columns, rules, comment, refs=None, with_file=Fals
 def describe(purpose, grain, source, extra=""):
     """Table comment: purpose, grain, source, owner and where the quality rules live."""
     return f"Purpose: {purpose} Grain: {grain} Source: {source} Owner: Silver team. Quality: rules in this file. {extra}".strip()
+
+
+# ----------------------------------------------------------------------------- data-quality metrics (built next to the tables)
+def table_metrics(name, spec):
+    """Metrics of one Silver table: one row per rule plus the exact-duplicate row.
+
+    Parameters: name (str) Silver table, spec (dict) its REGISTRY entry. Returns: DataFrame with METRIC_COLUMNS.
+    records_checked = Bronze rows that reached the rules (silver + quarantine); records_failed = rows that broke the rule
+    (quarantine rules counted from quarantine.reasons, warn rules from silver.dq_flags); uniqueness compares with Bronze."""
+    cat = spark().conf.get("source_catalog")
+    s, q = spark().read.table(f"{cat}.silver.{name}"), spark().read.table(f"{cat}.quarantine.{name}")
+    out = s.groupBy().count().withColumnRenamed("count", "n_silver").crossJoin(q.groupBy().count().withColumnRenamed("count", "n_quar"))
+    out = out.crossJoin(spark().read.table(bronze_name(spec["bronze"])).groupBy().count().withColumnRenamed("count", "n_bronze"))
+    rules = spark().createDataFrame([(a, k, r, f"{k}:{r}") for a, k, r, _ in spec["rules"]],
+                                    "action string, kpi string, rule string, reason string")
+    fails = (q.select(F.explode("reasons").alias("reason")).unionByName(s.select(F.explode(F.split("dq_flags", ",")).alias("reason")))
+              .groupBy("reason").agg(F.count("*").alias("records_failed")))
+    per_rule = (rules.join(fails, "reason", "left").crossJoin(out)
+                .select("kpi", "rule", "action", (F.col("n_silver") + F.col("n_quar")).alias("records_checked"),
+                        F.coalesce("records_failed", F.lit(0)).alias("records_failed")))
+    dups = out.select(F.lit("uniqueness").alias("kpi"), F.lit("exact_duplicate").alias("rule"), F.lit("drop").alias("action"),
+                      F.col("n_bronze").alias("records_checked"), (F.col("n_bronze") - F.col("n_silver") - F.col("n_quar")).alias("records_failed"))
+    pct = F.when(F.col("records_checked") > 0, F.round(F.col("records_failed") / F.col("records_checked") * 100, 4))
+    return (per_rule.unionByName(dups).withColumn("table_name", F.lit(name)).withColumn("failure_pct", pct)
+            .withColumn("run_ts", F.current_timestamp()).select(*METRIC_COLUMNS))
+
+
+def publish_metrics(pipeline):
+    """Registers the materialized view logging.dq_metrics_<pipeline> (one row per table and rule of THIS pipeline).
+
+    Parameters: pipeline (str), "batch" or "streaming". Returns: nothing. Call once per pipeline; the query runs after every
+    publish() of the pipeline has registered its rules. It is a materialized view because the counts need a full recompute."""
+    @dlt.table(name=f"logging.dq_metrics_{pipeline}", table_properties={"quality": "silver"},
+               comment=f"Purpose: data-quality summary of the {pipeline} Silver pipeline. Grain: one row per table and rule. "
+                       "Source: silver.* and quarantine.* tables. Owner: Silver team. failure_pct = records_failed / records_checked * 100.")
+    def _metrics():
+        return reduce(lambda a, b: a.unionByName(b), [table_metrics(n, spec) for n, spec in REGISTRY.items()])
