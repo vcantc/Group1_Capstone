@@ -1,7 +1,9 @@
-"""Silver, part 3 (same pipeline as the batch files): Kafka events online_orders and inventory_events.
+"""Silver streaming pipeline `silver_streaming` (source file: this one only): Kafka events online_orders and inventory_events.
 
 Per topic: Bronze stream -> JSON parsed -> duplicate events removed (event_id, 1 hour watermark) -> KPI rules -> silver + quarantine.
 A malformed message has NULL columns, _is_valid_json = false and is quarantined with its original text.
+Foreign keys are checked against silver.customers, stores and products of the batch pipeline (read by full name), so run silver_batch first.
+It also publishes logging.dq_metrics_streaming (last line).
 """
 import os
 import sys
@@ -16,7 +18,7 @@ except NameError:
 
 from pyspark.sql import functions as F
 
-from rules import WARN, accurate, bronze_name, complete, consistent, describe, known_flag, publish, spark, sql_list, valid
+from rules import WARN, accurate, bronze_name, complete, consistent, describe, known_flag, publish, publish_metrics, spark, sql_list, valid
 
 WATERMARK = "1 hour"        # how long event_ids are remembered for duplicate removal
 LATE_SECONDS = 15 * 60      # reached Kafka more than 15 minutes after its event time = late
@@ -96,3 +98,5 @@ publish("inventory_events", "store_inventory_events", lambda: events("store_inve
         comment=describe("Validated store inventory movements (restock, adjustment, write-off).", "one row per event_id",
                          "bronze Kafka topic store_inventory_events",
                          "quantity_change is signed: positive adds stock, negative removes stock."))
+
+publish_metrics("streaming")   # logging.dq_metrics_streaming: rule counts of this pipeline's tables
