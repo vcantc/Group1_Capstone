@@ -1,11 +1,16 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # 01_create_schemas: project foundation (first task of the job)
 # MAGIC Checks the Key Vault secrets and the ADLS containers, then creates the schemas, the Volumes and the ingestion log. Safe to run again.
 
 # COMMAND ----------
 
-# MAGIC %run ./00_config
+# DBTITLE 1,Load shared config
+# MAGIC %run ./00_config $storage_account="stcap"
 
 # COMMAND ----------
 
