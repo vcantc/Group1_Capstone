@@ -1,7 +1,8 @@
-"""Silver, part 1 (same pipeline as silver_mongo.py and silver_kafka.py): CSV datasets as streaming tables.
+"""Silver batch pipeline, part 1 (same pipeline as silver_mongo.py): CSV datasets as streaming tables.
 
 calendar, regions, stores, promotions, transactions, returns. Each: typed columns, KPI rules (rules.py), silver.<name> + quarantine.<name>.
-Pipeline settings: root folder 02_silver, source folders batch/, streaming/ and quality/, configuration source_catalog.
+Pipeline `silver_batch`: root folder 02_silver, source files batch/silver_mongo.py and batch/silver_batch.py, configuration source_catalog.
+It also publishes logging.dq_metrics_batch (last line).
 """
 import os
 import sys
@@ -16,7 +17,7 @@ except NameError:
 
 from pyspark.sql import functions as F
 
-from rules import WARN, accurate, bronze_stream, complete, consistent, describe, publish, sql_list, typed, valid
+from rules import WARN, accurate, bronze_stream, complete, consistent, describe, publish, publish_metrics, sql_list, typed, valid
 
 SALES_REGIONS = ("Canada West", "Central West", "Mexico Central", "Mexico South", "Mexico West", "North West", "South West")
 RETURN_REASONS = ("DAMAGED", "EXPIRED", "QUALITY", "WRONG_ITEM", "CHANGED_MIND")
@@ -107,3 +108,5 @@ publish("returns", "returns", returns, ["return_id", "return_date", "product_id"
         with_file=True,
         comment=describe("Returned items by store and day.", "one row per return line (return_id)", "bronze returns CSV",
                          "return_reason is UPPER case; blank or unknown reasons are stored as UNKNOWN."))
+
+publish_metrics("batch")   # logging.dq_metrics_batch: rule counts of this pipeline's tables
