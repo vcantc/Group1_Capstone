@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # 01_gold_governance: row filter, masks, tags, secure views and grants on Gold
 # MAGIC Runs after the Gold pipelines (they own the tables, so policies are applied through secure views `gold.v_*`, the
@@ -12,15 +16,15 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "capstone_db_ws", "Catalog")
+dbutils.widgets.text("catalog", "capstone_ws", "Catalog")
 dbutils.widgets.text("regional_manager", "", "Regional manager user or group (optional)")
 dbutils.widgets.text("regional_manager_region", "North West", "Their sales_region")
 
 CATALOG = dbutils.widgets.get("catalog").strip()
 G = f"{CATALOG}.gold"
 
-GROUPS = {"engineers": "data_engineers", "analysts": "analysts", "managers": "regional_managers",
-          "executives": "executives", "admins": "admins"}
+GROUPS = {"engineers": "Data Engineers", "Analysts": "Analysts", "managers": "Regional Managers",
+          "Executives": "Executives", "Admins": "Admins"}
 problems = []   # anything the workspace refused, reported at the end
 
 
@@ -41,7 +45,7 @@ CREATE TABLE IF NOT EXISTS {G}.region_access (principal STRING NOT NULL, sales_r
 COMMENT 'Row-level security mapping: a user or group and the sales_region it may see (ALL = every region). Owner: governance.'
 """)
 
-seed = [(GROUPS[g], "ALL") for g in ("engineers", "executives", "admins", "analysts")]
+seed = [(GROUPS[g], "ALL") for g in ("engineers", "Executives", "Admins", "Analysts")]
 manager = dbutils.widgets.get("regional_manager").strip()
 if manager:
     seed.append((manager, dbutils.widgets.get("regional_manager_region").strip()))
@@ -62,17 +66,17 @@ RETURN EXISTS (SELECT 1 FROM {G}.region_access a
 
 spark.sql(f"""
 CREATE OR REPLACE FUNCTION {G}.mask_pii(value STRING) RETURNS STRING
-COMMENT 'Personal data in clear only for data engineers and admins; everyone else sees a mask.'
-RETURN CASE WHEN is_account_group_member('{GROUPS["engineers"]}') OR is_account_group_member('{GROUPS["admins"]}') THEN value
+COMMENT 'Personal data in clear only for data engineers and Admins; everyone else sees a mask.'
+RETURN CASE WHEN is_account_group_member('{GROUPS["engineers"]}') OR is_account_group_member('{GROUPS["Admins"]}') THEN value
             WHEN value IS NULL THEN NULL
             ELSE '***MASKED***' END
 """)
 
 spark.sql(f"""
 CREATE OR REPLACE FUNCTION {G}.mask_financial(value DECIMAL(18,4)) RETURNS DECIMAL(18,4)
-COMMENT 'Cost, profit and margin are NULL for analysts.'
-RETURN CASE WHEN is_account_group_member('{GROUPS["analysts"]}')
-                 AND NOT (is_account_group_member('{GROUPS["engineers"]}') OR is_account_group_member('{GROUPS["admins"]}'))
+COMMENT 'Cost, profit and margin are NULL for Analysts.'
+RETURN CASE WHEN is_account_group_member('{GROUPS["Analysts"]}')
+                 AND NOT (is_account_group_member('{GROUPS["engineers"]}') OR is_account_group_member('{GROUPS["Admins"]}'))
             THEN NULL ELSE value END
 """)
 
@@ -203,12 +207,12 @@ for schema in ("quarantine", "logging"):
 # COMMAND ----------
 
 # MAGIC %md ## Grants
-# MAGIC Analysts, regional managers and executives read the secure views only; nothing in bronze, silver or quarantine.
+# MAGIC Analysts, regional managers and Executives read the secure views only; nothing in bronze, silver or quarantine.
 # MAGIC Data engineers get full access to every layer.
 
 # COMMAND ----------
 
-readers = [GROUPS[g] for g in ("analysts", "managers", "executives")]
+readers = [GROUPS[g] for g in ("Analysts", "managers", "Executives")]
 for group in readers + [GROUPS["engineers"]]:
     run(f"GRANT USE CATALOG ON CATALOG {CATALOG} TO `{group}`", f"grant catalog to {group}")
     run(f"GRANT USE SCHEMA ON SCHEMA {G} TO `{group}`", f"grant gold schema to {group}")

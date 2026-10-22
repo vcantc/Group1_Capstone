@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # 02_gold_tests: Gold validation (last task of the job)
 # MAGIC No dashboard number is trusted until an independent query reproduces it from Silver (gold_plan.md section 4).
@@ -12,7 +16,7 @@
 import uuid
 from datetime import datetime, timezone
 
-dbutils.widgets.text("catalog", "capstone_db_ws", "Catalog")
+dbutils.widgets.text("catalog", "capstone_ws", "Catalog")
 dbutils.widgets.dropdown("expect_live", "no", ["no", "yes"], "Producer running (freshness critical)")
 
 CATALOG = dbutils.widgets.get("catalog").strip()
