@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # 01_gold_governance: row filter, masks, tags, secure views and grants on Gold
 # MAGIC Runs after the Gold pipelines (they own the tables, so policies are applied through secure views `gold.v_*`, the
@@ -12,7 +16,8 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "capstone_db_ws", "Catalog")
+# DBTITLE 1,Cell 2
+dbutils.widgets.text("catalog", "capstone_ws", "Catalog")
 dbutils.widgets.text("regional_manager", "", "Regional manager user or group (optional)")
 dbutils.widgets.text("regional_manager_region", "North West", "Their sales_region")
 
