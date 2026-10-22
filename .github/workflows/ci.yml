@@ -28,11 +28,11 @@ jobs:
   # DATABRICKS_HOST and DATABRICKS_TOKEN (a personal access token with the workspace scope).
   update-shared-folder:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/development'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
       DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
     steps:
       - uses: databricks/setup-cli@main
-      - run: databricks repos update /Workspace/Shared/Group1_Capstone --branch development
+      - run: databricks repos update /Workspace/Shared/Group1_Capstone --branch main
