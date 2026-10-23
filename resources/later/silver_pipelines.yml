@@ -1,0 +1,56 @@
+# Not deployed yet: move this file up to resources/ to bring the Silver pipelines into the bundle.
+resources:
+  pipelines:
+    silver_batch:
+      name: silver_batch
+      catalog: ${var.catalog}
+      schema: silver
+      root_path: ../02_silver
+      libraries:
+        - file:
+            path: ../02_silver/batch/silver_batch.py
+        - file:
+            path: ../02_silver/batch/silver_mongo.py
+      configuration:
+        source_catalog: ${var.catalog}
+      clusters:
+        - label: default
+          node_type_id: Standard_D4a_v4
+          driver_node_type_id: Standard_D4a_v4
+          num_workers: 0
+          spark_conf:
+            spark.databricks.cluster.profile: singleNode
+            spark.master: local[*]
+          custom_tags:
+            ResourceClass: SingleNode
+      continuous: false
+      photon: false
+      serverless: false
+      edition: ADVANCED
+      channel: CURRENT
+
+    silver_streaming:
+      name: silver_streaming
+      catalog: ${var.catalog}
+      schema: silver
+      root_path: ../02_silver
+      libraries:
+        - file:
+            path: ../02_silver/streaming/silver_kafka.py
+      configuration:
+        source_catalog: ${var.catalog}
+      clusters:
+        - label: default
+          node_type_id: Standard_D4a_v4
+          driver_node_type_id: Standard_D4a_v4
+          num_workers: 0
+          spark_conf:
+            spark.databricks.cluster.profile: singleNode
+            spark.master: local[*]
+          custom_tags:
+            ResourceClass: SingleNode
+      continuous: false
+      photon: false
+      serverless: false
+      edition: ADVANCED
+      channel: CURRENT
