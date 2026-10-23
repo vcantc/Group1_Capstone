@@ -1,0 +1,106 @@
+resources:
+  jobs:
+    # Bronze ingestion. No schedule: run on demand (the Kafka job is the source simulator plus ingest).
+    # Classic single-node compute on purpose: 00_config sets the ADLS account key on the Spark session,
+    # which serverless does not allow (README, known limitation 8).
+    batch_ingest:
+      name: batch_ingest
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      performance_target: PERFORMANCE_OPTIMIZED
+
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: secret_scope
+          default: ${var.secret_scope}
+        - name: storage_account
+          default: ${var.storage_account}
+
+      job_clusters:
+        - job_cluster_key: ingest_cluster
+          new_cluster:
+            spark_version: 18.x-scala2.13
+            node_type_id: Standard_D4a_v4
+            num_workers: 0
+            data_security_mode: USER_ISOLATION
+            autotermination_minutes: 20
+            spark_conf:
+              spark.master: local[*, 4]
+              spark.databricks.cluster.profile: singleNode
+            custom_tags:
+              ResourceClass: SingleNode
+
+      tasks:
+        - task_key: setup
+          job_cluster_key: ingest_cluster
+          notebook_task:
+            notebook_path: ../00_setup/01_create_schemas.py
+
+        - task_key: csv
+          depends_on:
+            - task_key: setup
+          job_cluster_key: ingest_cluster
+          notebook_task:
+            notebook_path: ../01_bronze/csv_adls/01_csv_autoloader_ingest.py
+
+        - task_key: mongodb
+          depends_on:
+            - task_key: setup
+          job_cluster_key: ingest_cluster
+          notebook_task:
+            notebook_path: ../01_bronze/mongodb/01_mongodb_ingest.py
+
+    streaming_ingest:
+      name: streaming_ingest
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      performance_target: PERFORMANCE_OPTIMIZED
+
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: secret_scope
+          default: ${var.secret_scope}
+        - name: storage_account
+          default: ${var.storage_account}
+        - name: duration_sec
+          default: "60"
+        - name: orders_per_sec
+          default: "2"
+
+      job_clusters:
+        - job_cluster_key: ingest_cluster
+          new_cluster:
+            spark_version: 18.x-scala2.13
+            node_type_id: Standard_D4a_v4
+            num_workers: 0
+            data_security_mode: USER_ISOLATION
+            autotermination_minutes: 20
+            spark_conf:
+              spark.master: local[*, 4]
+              spark.databricks.cluster.profile: singleNode
+            custom_tags:
+              ResourceClass: SingleNode
+
+      tasks:
+        - task_key: setup
+          job_cluster_key: ingest_cluster
+          notebook_task:
+            notebook_path: ../00_setup/01_create_schemas.py
+
+        - task_key: producer
+          depends_on:
+            - task_key: setup
+          job_cluster_key: ingest_cluster
+          notebook_task:
+            notebook_path: ../01_bronze/kafka/01_kafka_event_generator.py
+
+        - task_key: kafka
+          depends_on:
+            - task_key: producer
+          job_cluster_key: ingest_cluster
+          notebook_task:
+            notebook_path: ../01_bronze/kafka/02_kafka_bronze_ingest.py

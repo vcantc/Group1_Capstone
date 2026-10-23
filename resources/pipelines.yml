@@ -1,0 +1,59 @@
+resources:
+  pipelines:
+    # Only the Gold pipelines are deployed for now (no schedule, never started by CI).
+    # They read silver.*, so Silver must exist before they are run.
+    gold_batch:
+      name: gold_batch
+      catalog: ${var.catalog}
+      schema: gold
+      root_path: ../03_gold
+      libraries:
+        - file:
+            path: ../03_gold/batch/gold_dimensions.py
+        - file:
+            path: ../03_gold/batch/gold_facts.py
+        - file:
+            path: ../03_gold/batch/gold_aggregates.py
+      configuration:
+        source_catalog: ${var.catalog}
+      clusters:
+        - label: default
+          node_type_id: Standard_D4a_v4
+          driver_node_type_id: Standard_D4a_v4
+          num_workers: 0
+          spark_conf:
+            spark.databricks.cluster.profile: singleNode
+            spark.master: local[*]
+          custom_tags:
+            ResourceClass: SingleNode
+      continuous: false
+      photon: false
+      serverless: false
+      edition: ADVANCED
+      channel: CURRENT
+
+    gold_realtime:
+      name: gold_realtime
+      catalog: ${var.catalog}
+      schema: gold
+      root_path: ../03_gold
+      libraries:
+        - file:
+            path: ../03_gold/realtime/gold_realtime.py
+      configuration:
+        source_catalog: ${var.catalog}
+      clusters:
+        - label: default
+          node_type_id: Standard_D4a_v4
+          driver_node_type_id: Standard_D4a_v4
+          num_workers: 0
+          spark_conf:
+            spark.databricks.cluster.profile: singleNode
+            spark.master: local[*]
+          custom_tags:
+            ResourceClass: SingleNode
+      continuous: false
+      photon: false
+      serverless: false
+      edition: ADVANCED
+      channel: CURRENT

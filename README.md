@@ -39,7 +39,9 @@ An Azure Databricks lakehouse for the Maven Market retail dataset. Data arrives 
   persona_tests.sql               queries to run as each persona (evidence)
 tests/unit/                       pytest unit tests (Silver rules, Gold model), run locally and in CI
 tests/run_real.py                 end-to-end test on the open-source pipeline engine (see Testing)
-.github/workflows/ci.yml          unit tests on pull requests and pushes to dev and main
+.github/workflows/ci.yml          unit tests, bundle validate on pull requests, bundle deploy on main
+databricks.yml                    Databricks Asset Bundle: variables and targets
+resources/                        pipelines.yml and jobs.yml of the bundle
 requirements-dev.txt              pytest and pyspark for the unit tests
 ```
 
@@ -270,9 +272,26 @@ The end-to-end run emulates AUTO CDC (not in the open-source engine) with a wind
 
 ## CI/CD
 
-`.github/workflows/ci.yml` runs the unit tests (`pytest tests/unit`, Java 17, Python 3.11) on every pull request to `development` or `main`, and on every push to `development` or `main`. It runs entirely on GitHub and needs no secrets.
+The project is a Databricks Asset Bundle: the pipelines and jobs are defined in the repository and deployed from it, so nothing is created by hand in the workspace.
 
-Delivery to Databricks is a Git folder, not a deploy: `/Workspace/Shared/Group1_Capstone` is a Databricks Git folder on branch `development`. After the tests pass on a push to `development`, the `update-shared-folder` job runs `databricks repos update` to pull the merged code into it. It needs the repository secrets `DATABRICKS_HOST` and `DATABRICKS_TOKEN` (a personal access token with the `workspace` scope); without them the job fails and the folder can still be updated by hand with **Pull**. The notebooks and pipelines that read their code from this folder run the merged code after the update.
+| File | Defines |
+|---|---|
+| `databricks.yml` | bundle name, the variables `catalog`, `secret_scope`, `storage_account`, and the `prod` target (catalog `capstone_ws`, deployed to `/Workspace/Shared/.bundle/maven_market_capstone/prod`) |
+| `resources/pipelines.yml` | `gold_batch` and `gold_realtime`, the only resources deployed for now |
+| `resources/later/` | `silver_pipelines.yml` and `jobs.yml` (`batch_ingest`, `streaming_ingest`), ready but not deployed; move a file up to `resources/` to include it |
+
+`.github/workflows/ci.yml` has three jobs:
+1. `test`: `pytest tests/unit` (Java 17, Python 3.11) on every pull request and push to `development` or `main`. No secrets.
+2. `validate`: `databricks bundle validate -t prod` after the tests, on every pull request and push. Changes nothing in Databricks.
+3. `deploy`: `databricks bundle deploy -t prod` on a push to `main` only. It updates the pipeline and job definitions and the notebook files; it never runs a job or starts a pipeline update.
+
+`validate` and `deploy` need the repository secrets `DATABRICKS_HOST`, `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` (the OAuth secret of a Databricks service principal).
+
+### One-time setup before the first deploy
+
+If `gold_batch` or `gold_realtime` already exist in the workspace, either delete them while they hold no tables, or bind them once (`databricks bundle deployment bind gold_batch <pipeline-id> -t prod`, the same for `gold_realtime`). Otherwise the first deploy creates duplicates that fight the old ones over the same tables. Deleting a pipeline also drops the tables it created.
+
+The Gold pipelines read `silver.*`, so run them only after Silver exists.
 
 ## Known limitations
 
