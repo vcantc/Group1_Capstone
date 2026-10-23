@@ -22,27 +22,22 @@ An Azure Databricks lakehouse for the Maven Market retail dataset. Data arrives 
   mongodb/00_mongo_source_loader.py      source simulator: loads staged files into MongoDB (never scheduled)
   mongodb/01_mongodb_ingest.py           MongoDB collections -> bronze_customers, bronze_products
 02_silver/
-  rules.py                        shared helpers: typing, Bronze readers, rule builders, publish()
-  batch/silver_batch.py           calendar, regions, stores, promotions, transactions, returns
-  batch/silver_mongo.py           customers, products
-  streaming/silver_kafka.py       online_orders, inventory_events
-  quality/dq_metrics.py           logging.dq_metrics: records checked / failed per rule
+  batch/silver_batch.py           pipeline silver_batch: calendar, regions, stores, customers, products, promotions, transactions, returns
+  streaming/silver_kafka.py       pipeline silver_streaming: online_orders, inventory_events
+  quality/dq_metrics.py           job notebook: creates the view logging.dq_metrics (records checked / failed per rule)
 03_gold/
-  model.py                        the dimensional model (keys, SCD2 dimensions, facts, aggregates) as plain DataFrame functions, shared with the unit tests
-  gold_config.py                  Silver and Gold table names, table properties and comments
-  batch/gold_dimensions.py        dim_date plus the five dimensions (materialized views over the Silver SCD2 tables)
-  batch/gold_facts.py             fact_sales, fact_returns
-  batch/gold_aggregates.py        agg_* business tables, metric_definitions
+  batch/gold_batch.py             pipeline gold_batch: the six dimensions, fact_sales, fact_returns, agg_* business tables, metric_definitions
   realtime/gold_realtime.py       fact_online_orders and fact_inventory_events (streaming), agg_orders_per_minute, agg_payment_mix_minute
   01_gold_governance.py           region filter, masks, tags, secure views gold.v_*, grants
   02_gold_tests.py                Gold validation -> logging.gold_test_results
   persona_tests.sql               queries to run as each persona (evidence)
-tests/unit/                       pytest unit tests (Silver rules, Gold model), run locally and in CI
+  dashboards/                     the AI/BI dashboard (Maven - Sales & Profit.lvdash.json); it reads only gold.v_* views and a few Gold tables
+tests/unit/                       pytest contract tests (notebooks compile, dashboard columns exist in Gold), run locally and in CI
 tests/run_real.py                 end-to-end test on the open-source pipeline engine (see Testing)
 .github/workflows/ci.yml          unit tests, bundle validate on pull requests, bundle deploy on main
 databricks.yml                    Databricks Asset Bundle: variables and targets
 resources/                        pipelines.yml and jobs.yml of the bundle
-requirements-dev.txt              pytest and pyspark for the unit tests
+requirements-dev.txt              pytest for the unit tests
 ```
 
 The notebooks are Databricks source files (`.py` with `# Databricks notebook source`), so they open as notebooks in a Databricks Git folder.
@@ -121,7 +116,7 @@ What the data contains:
 4. **Kafka:**
    1. Run `01_bronze/kafka/01_kafka_event_generator` (parameters `duration_sec`, `orders_per_sec`).
    2. Run `01_bronze/kafka/02_kafka_bronze_ingest`. It can be scheduled every few minutes.
-5. **Silver:** run the Silver pipeline (see below).
+5. **Silver:** run the `silver_batch` pipeline, then `silver_streaming`, then the `02_silver/quality/dq_metrics` notebook (see below).
 6. **Gold:** run the `gold_batch` pipeline, then the `gold_realtime` pipeline (it joins to the dimensions of `gold_batch`).
 7. **Governance and tests:** run `03_gold/01_gold_governance`, then `03_gold/02_gold_tests`.
 
@@ -159,43 +154,47 @@ All Bronze tables are append only. Values are kept as strings, and the raw data 
 
 ## Silver
 
-One Lakeflow Declarative Pipeline runs all of Silver. Silver does four things only: quality checks, quarantine, cleaning/typing and removal of exact duplicates. The five dimension datasets (customers, products, stores, regions, promotions) are also kept as SCD Type 2 history here, with the built-in AUTO CDC flow. Joins between tables belong to Gold.
+Two Lakeflow Declarative Pipelines run Silver: `silver_batch` (CSV and MongoDB tables) and `silver_streaming` (Kafka events, which needs `silver_batch` first). Silver does four things only: quality checks, quarantine, cleaning/typing and removal of exact duplicates. The five dimension datasets (customers, products, stores, regions, promotions) are also kept as SCD Type 2 history here, with the built-in AUTO CDC flow. Joins between tables belong to Gold.
 
 ### Pipeline settings
 
 | Setting | Value |
 |---|---|
-| Root folder | `02_silver` |
-| Source folders | `batch/`, `streaming/`, `quality/` |
-| Default catalog / schema | your catalog / `silver` |
-| Configuration | `source_catalog = <catalog that holds the bronze schema>` (required, no default) |
+| Pipeline | `silver_batch` | `silver_streaming` |
+|---|---|---|
+| Root folder | `02_silver` | `02_silver` |
+| Source file | `batch/silver_batch.py` | `streaming/silver_kafka.py` |
+| Default catalog / schema | your catalog / `silver` | your catalog / `silver` |
+| Configuration | `source_catalog = <catalog that holds the bronze schema>` (required, no default) | same |
 
 ### How a table is built
 
-Every Silver table is a **streaming table** (incremental, checkpointed). `rules.publish()` creates two per dataset:
+Every table is built in the same four steps, written out in the notebook (no shared helper module):
 
-```
-silver.{name}      clean rows, typed columns, ingestion_ts, dq_flags (and source_file for CSV)
-quarantine.{name}  rejected rows: dataset, reasons, raw_record, source_file, ingestion_ts
-```
+| Step | Object | What it does |
+|---|---|---|
+| 1 | `<table>_typed` (view) | reads Bronze, types every column, checks the foreign keys and lists the rules each row breaks |
+| 2 | `<table>_checked` (temporary table) | built-in expectations: **drop** rows that break a quarantine rule, **count** rows that break a warn rule |
+| 3 | `silver.<table>` | the rows that passed (`dq_flags` lists the warn rules they broke) |
+| 4 | `quarantine.<table>` | the dropped rows: `dataset`, `reasons`, `raw_record`, `source_file`, `ingestion_ts` |
 
-For the five dimension datasets, `silver.{name}` is the target of `create_auto_cdc_flow(stored_as_scd_type=2)`: one row per version with `__START_AT` and `__END_AT` (NULL while current). Customers and products are sequenced by `last_modified`, the CSV dimensions by `ingestion_ts`. The flow reads the good rows through a temporary view `{name}_clean`, which is not stored in the catalog; AUTO CDC needs a named source, and the check logic is written once.
+For the five dimension datasets, step 3 is the target of `create_auto_cdc_flow(stored_as_scd_type=2)`: one row per version with `__START_AT` and `__END_AT` (NULL while current). Customers and products are sequenced by `last_modified`, the CSV dimensions by `ingestion_ts`.
 
-A rule is `(action, kpi, name, SQL condition that is TRUE for a good row)`. A missing value passes a rule; completeness rules catch it.
+A rule is a name and a SQL condition that is TRUE for a good row. A missing value passes every rule except its own completeness rule. The rule name starts with its quality dimension: `completeness_`, `validity_`, `accuracy_`, `consistency_` or `referential_integrity_`.
 
 | Action | Effect |
 |---|---|
-| **quarantine** | the row goes to `quarantine.<name>` with the reason `kpi:rule` |
-| **warn** | the row stays in `silver.<name>`; `kpi:rule` is listed in `dq_flags` |
-| **fail** | the update stops. Used once: Bronze must provide `_ingested_at` |
+| **quarantine** | the row goes to `quarantine.<table>` with the broken rule names in `reasons` |
+| **warn** | the row stays in `silver.<table>`; the rule names are listed in `dq_flags` |
+| **fail** | the update stops. Used once: Bronze must provide `_ingested_at` for transactions |
 
-The KPIs are completeness, validity, accuracy, consistency, referential integrity and uniqueness. Referential integrity is checked against the Silver reference tables (a stream-static join). Exact duplicates are the only rows removed silently: CSV and Mongo rows equal on their raw columns (transactions on their business key), Kafka events by `event_id` within a 1 hour watermark.
+Referential integrity is checked against the Silver reference tables. Exact duplicates are the only rows removed silently: CSV rows equal on their raw columns, Kafka events by `event_id` within a 1 hour watermark.
 
 Typing is safe: a value that cannot be converted becomes NULL and a rule catches it. Nothing raises an error on bad data.
 
 ### Data quality summary: `logging.dq_metrics`
 
-A materialized view (the one place Silver needs a full recomputation) with one row per table and rule: `table_name, kpi, rule, action, records_checked, records_failed, failure_pct, run_ts`. Rules that failed nothing still appear, and `uniqueness:exact_duplicate` compares Bronze rows with Silver plus quarantine.
+A view created by the `02_silver/quality/dq_metrics` notebook, which runs as a job task after both pipelines: one row per table and failed rule with `table_name, kpi, rule, action, records_checked, records_failed, failure_pct, run_ts`. Only rules that failed at least one row appear, and `uniqueness / exact_duplicate` compares Bronze rows with Silver plus quarantine.
 
 ### Tables
 
@@ -229,7 +228,7 @@ Rejected rows are in `quarantine.<table>` (`reasons`), warnings in `silver.<tabl
 
 ## Gold
 
-A star schema built by two Lakeflow Declarative Pipelines. Gold reads only `silver.*`. Every transformation lives in `03_gold/model.py`, so the pipelines and the unit tests run the same code. Every Gold table is a materialized view except `fact_online_orders` and `fact_inventory_events`, which are streaming tables fed by Kafka.
+A star schema built by two Lakeflow Declarative Pipelines. Gold reads only `silver.*`. Each pipeline is one self-contained notebook. Every Gold table is a materialized view except `fact_online_orders` and `fact_inventory_events`, which are streaming tables fed by Kafka.
 
 ### Pipeline settings
 
@@ -243,8 +242,8 @@ A star schema built by two Lakeflow Declarative Pipelines. Gold reads only `silv
 
 ### Model
 
-- **Keys:** every surrogate key is `xxhash64` of the business key (dimensions: key plus version start), so a rebuild gives the same keys. Every dimension has an `UNKNOWN` row with key `-1`.
-- **SCD Type 2 on customer, product, store, region and promotion.** The history is built in Silver (AUTO CDC). Each `dim_<name>` is a materialized view over that Silver table that adds the surrogate key, `effective_from`, `effective_to` (end exclusive), `is_current` and the UNKNOWN row. Late or out-of-order changes are placed by the Silver sequence column.
+- **Keys:** every surrogate key is `xxhash64` of the business key (dimensions: key plus version start), so a rebuild gives the same keys. There are no `UNKNOWN` rows: Silver already quarantines rows with a missing or unknown key, so a NULL key in Gold means a lost join and `02_gold_tests` fails on it.
+- **SCD Type 2 on customer, product, store, region and promotion.** The history is built in Silver (AUTO CDC). Each `dim_<name>` is a materialized view over that Silver table that adds the surrogate key, `effective_from`, `effective_to` (end exclusive) and `is_current`. Late or out-of-order changes are placed by the Silver sequence column.
 - **`dim_date`** is a plain materialized view over `silver.calendar`.
 - **Facts report against the right history.** A fact joins each dimension version valid on its event date (`as_of`). A key's first version is valid from `1900-01-01` (initial-load convention), so facts older than the first recorded change use it. A store's region is the one valid on the same date.
 - **`fact_sales`:** one row per product line sold, from a store receipt or an online order event. Price and cost are the product version valid on the sale date. A store line gets the matching promotion with the highest `discount_pct` (brand, date range, region or all regions). An `ORDER_CANCELLED` line has a negative quantity, so it reduces every total.
@@ -263,9 +262,9 @@ A star schema built by two Lakeflow Declarative Pipelines. Gold reads only `silv
 
 | Level | What | How to run |
 |---|---|---|
-| Unit | Silver typing, rule builders and referential flag; Gold SCD2, as-of joins, promotions, measures, aggregates (25 tests on hand-made data) | `pip install -r requirements-dev.txt` then `python -m pytest tests/unit` (Java 17) |
+| Unit | Contract tests, no Spark needed: every notebook compiles, every Gold table and column the dashboard reads is produced by the notebooks, the bundle points at existing sources | `pip install -r requirements-dev.txt` then `python -m pytest tests/unit` |
 | End to end | Bronze build, Silver and Gold on the open-source Spark Declarative Pipelines engine, with the answer-key comparison and Gold integrity checks | `tests/run_real.py` (needs a Spark Connect server; not part of the deployment) |
-| Data | `02_gold_tests` notebook: keys, SCD2 integrity, row counts, unit bridge, measure identities, aggregate tie-out, and five warn-level cross-row checks for the rules not in Silver (return before first sale, returns above units sold, return with no sale, overlapping promotions, shared SKU). Results in `logging.gold_test_results` | last task of the job |
+| Data | `02_gold_tests` notebook: keys, SCD2 integrity, row counts, unit bridge, measure identities, aggregate tie-out, defect leakage and freshness. Results in `logging.gold_test_results` | last task of the job |
 | Security | `persona_tests.sql`, one run per persona | manual evidence |
 
 The end-to-end run emulates AUTO CDC (not in the open-source engine) with a window function; the Unity Catalog parts (masks, row filters, grants) can only be proven in the workspace.

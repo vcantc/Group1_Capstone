@@ -9,11 +9,7 @@ resources:
       root_path: ../03_gold
       libraries:
         - file:
-            path: ../03_gold/batch/gold_dimensions.py
-        - file:
-            path: ../03_gold/batch/gold_facts.py
-        - file:
-            path: ../03_gold/batch/gold_aggregates.py
+            path: ../03_gold/batch/gold_batch.py
       configuration:
         source_catalog: ${var.catalog}
       clusters:

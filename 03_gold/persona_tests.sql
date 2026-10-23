@@ -1,4 +1,4 @@
--- Persona tests (gold_plan.md group H, requirement 70). Run each block as a real member of that group, in a SQL
+-- Persona tests (requirement 70). Run each block as a real member of that group, in a SQL
 -- editor with the project catalog selected, and keep a screenshot of every result next to this query text.
 -- Setup: run 03_gold/01_gold_governance with regional_manager = <test user> and regional_manager_region = North West.
 

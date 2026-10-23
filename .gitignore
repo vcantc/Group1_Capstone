@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 .venv/
 venv*/
+synth_small/
+tools/
 
 # Databricks / local tooling
 .databricks/

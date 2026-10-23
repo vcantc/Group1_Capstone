@@ -9,8 +9,6 @@ resources:
       libraries:
         - file:
             path: ../02_silver/batch/silver_batch.py
-        - file:
-            path: ../02_silver/batch/silver_mongo.py
       configuration:
         source_catalog: ${var.catalog}
       clusters:
