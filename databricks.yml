@@ -1,0 +1,43 @@
+bundle:
+  name: maven_market_capstone
+
+include:
+  - resources/*.yml
+
+# Only the notebooks and pipeline sources go to the workspace, not tests, docs or sample data.
+sync:
+  exclude:
+    - tests/**
+    - .github/**
+    - "*.zip"
+    - "*.docx"
+    - "*.md"
+    - requirements-dev.txt
+
+variables:
+  catalog:
+    description: Unity Catalog catalog that the notebooks, pipelines and jobs read and write.
+  secret_scope:
+    description: Key Vault backed secret scope with the Mongo, Confluent and ADLS secrets.
+    default: keyvaultcap
+  storage_account:
+    description: ADLS Gen2 account with the landing container.
+    default: stcapstone1
+
+targets:
+  # The shared project, deployed by GitHub Actions on every merge to main.
+  prod:
+    mode: production
+    default: true
+    workspace:
+      host: https://adb-7405612082740534.14.azuredatabricks.net
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: capstone_ws
+    # The deploying identities keep manage rights on every resource, so CI can update
+    # the pipelines and jobs that were first deployed from a laptop.
+    permissions:
+      - service_principal_name: c4365123-29b1-43d1-bd2b-c9dd041a4dd4
+        level: CAN_MANAGE
+      - user_name: nimbalkar.k.n@outlook.com
+        level: CAN_MANAGE
