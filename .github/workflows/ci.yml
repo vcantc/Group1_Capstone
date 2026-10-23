@@ -24,15 +24,32 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest tests/unit
 
-  # Pulls the merged code into the shared Databricks Git folder. Needs the repository secrets
-  # DATABRICKS_HOST and DATABRICKS_TOKEN (a personal access token with the workspace scope).
-  update-shared-folder:
+  # Checks the bundle (databricks.yml and resources/) against the workspace on every pull request
+  # and push. It changes nothing in Databricks. Needs the repository secrets DATABRICKS_HOST,
+  # DATABRICKS_CLIENT_ID and DATABRICKS_CLIENT_SECRET (OAuth secret of a service principal).
+  validate:
     needs: test
+    runs-on: ubuntu-latest
+    env:
+      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: databricks/setup-cli@main
+      - run: databricks bundle validate -t prod
+
+  # Deploys the merged code to the workspace as the prod target. It only updates the definitions of
+  # the pipelines and jobs and the notebook files; it never runs a job or starts a pipeline update.
+  deploy:
+    needs: validate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+      DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
     steps:
+      - uses: actions/checkout@v4
       - uses: databricks/setup-cli@main
-      - run: databricks repos update /Workspace/Shared/Group1_Capstone --branch main
+      - run: databricks bundle deploy -t prod
