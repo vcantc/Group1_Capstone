@@ -88,11 +88,11 @@ Created by `01_create_schemas`:
 
 ## Synthetic data
 
-`maven_market_synthetic_data.zip` contains `synth_out/`, built from the original Maven Market CSVs with seed 42:
+`maven_market_synthetic_data.zip` contains `synth_out/`, built from the original Maven Market CSVs with seed 42. The original data ends in 1998, so the batch files are re-sampled to cover every month from 1997-01 to 2026-09 with no gap (the live Kafka events are dated 2026):
 
 | Folder | Contents | Upload to |
 |---|---|---|
-| `batch/transactions`, `batch/returns` | 24 monthly files, 1997-01 to 1998-12 | `landing/transactions/`, `landing/returns/` |
+| `batch/transactions`, `batch/returns` | 357 monthly files each, 1997-01 to 2026-09, about 500 to 600 sales rows per month (about 194,000 transaction rows and 7,900 return rows in total) | `landing/transactions/`, `landing/returns/` |
 | `batch/reference` | Calendar, Stores, Regions, Promotions | `landing/calendar/`, `landing/stores/`, `landing/regions/`, `landing/promotions/` |
 | `batch/reference_changes` | defect rows for the reference tables (send as a later batch) | the same landing folders, after the first load |
 | `batch/special` | file whose `quantity` column is renamed `qty` (schema drift test) | `landing/transactions/` |
@@ -101,9 +101,14 @@ Created by `01_create_schemas`:
 | `answer_key` | every planted defect (file, row, code, expected action) | not ingested; use it to verify quality results |
 
 What the data contains:
-- The calendar covers 1997-01-01 to 2026-12-31, so live Kafka events still join to it.
-- July 1998 is an incident month, with a volume spike and about 8% bad rows (about 1% in other months).
+- Every transaction row is a re-dated copy of a clean row of the original data, so all customer, product and store IDs are real. Reference tables, Mongo files and Kafka IDs are the full original size, not sampled.
+- Returns are generated from the sales of the same month, so the "return has a matching sale" checks stay meaningful.
+- Volume follows a mild seasonal pattern (low in winter, peak in December), so the dashboard trends are not flat.
+- The calendar covers 1997-01-01 to 2026-12-31, so live Kafka events still join to it. Batch data stops at 2026-09 because Silver rejects dates in the future.
+- About 1% of the rows per month carry planted defects, and every defect type appears at least a few times a year. July 1998 is the incident month with about 8% bad rows.
+- Three Mongo customers who moved are included in every 1997 and 1998 month, so the SCD2 demonstration has sales to join.
 - A `channel` column appears from September 1998, to test schema evolution.
+- The answer key is rebuilt for these files.
 
 ## Run order
 
