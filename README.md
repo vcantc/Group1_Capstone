@@ -28,7 +28,8 @@ An Azure Databricks lakehouse for the Maven Market retail dataset. Data arrives 
 03_gold/
   batch/gold_batch.py             pipeline gold_batch: the six dimensions, fact_sales, fact_returns, agg_* business tables, metric_definitions
   realtime/gold_realtime.py       fact_online_orders and fact_inventory_events (streaming), agg_orders_per_minute, agg_payment_mix_minute
-  01_gold_governance.py           region filter, masks, tags, secure views gold.v_*, grants
+  03_gold_views.py                job notebook: gold.region_access and the secure views gold.v_* (row filter, masks, grants)
+  01_gold_governance.py           earlier function-based version of the secure views; superseded by 03_gold_views.py
   02_gold_tests.py                Gold validation -> logging.gold_test_results
   persona_tests.sql               queries to run as each persona (evidence)
   dashboards/                     the AI/BI dashboard (Maven - Sales & Profit.lvdash.json); it reads only gold.v_* views and a few Gold tables
@@ -36,7 +37,7 @@ tests/unit/                       pytest contract tests (notebooks compile, dash
 tests/run_real.py                 end-to-end test on the open-source pipeline engine (see Testing)
 .github/workflows/ci.yml          unit tests, bundle validate on pull requests, bundle deploy on main
 databricks.yml                    Databricks Asset Bundle: variables and targets
-resources/                        pipelines.yml and jobs.yml of the bundle
+resources/                        pipelines.yml of the bundle; later/ holds silver_pipelines.yml and jobs.yml, not deployed yet
 requirements-dev.txt              pytest for the unit tests
 ```
 
@@ -46,7 +47,7 @@ The notebooks are Databricks source files (`.py` with `# Databricks notebook sou
 
 | What | Details |
 |---|---|
-| Unity Catalog catalog | default `capstone_db_ws` (one per environment) |
+| Unity Catalog catalog | default `capstone_db_ws` in the notebooks; the deployed workspace and the bundle's `prod` target use `capstone_ws` (one per environment) |
 | ADLS Gen2 storage account | container `landing` (reference files are in the Volume `bronze.reference`) |
 | Key Vault backed secret scope | default name `keyvault` |
 | MongoDB Atlas | database `maven_db`, collections `customers` and `products` |
@@ -118,7 +119,7 @@ What the data contains:
    2. Run `01_bronze/kafka/02_kafka_bronze_ingest`. It can be scheduled every few minutes.
 5. **Silver:** run the `silver_batch` pipeline, then `silver_streaming`, then the `02_silver/quality/dq_metrics` notebook (see below).
 6. **Gold:** run the `gold_batch` pipeline, then the `gold_realtime` pipeline (it joins to the dimensions of `gold_batch`).
-7. **Governance and tests:** run `03_gold/01_gold_governance`, then `03_gold/02_gold_tests`.
+7. **Secure views and tests:** run `03_gold/03_gold_views` (as a Data Engineer or Admin), then `03_gold/02_gold_tests`. Run `03_gold_views` again after `gold_realtime` has produced its tables, because it skips a view whose Gold table does not exist yet.
 
 
 Each ingestion notebook is idempotent: a rerun adds 0 rows.
@@ -160,7 +161,7 @@ Two Lakeflow Declarative Pipelines run Silver: `silver_batch` (CSV and MongoDB t
 
 | Setting | Value |
 |---|---|
-| Pipeline | `silver_batch` | `silver_streaming` |
+| Setting | `silver_batch` | `silver_streaming` |
 |---|---|---|
 | Root folder | `02_silver` | `02_silver` |
 | Source file | `batch/silver_batch.py` | `streaming/silver_kafka.py` |
@@ -252,11 +253,21 @@ A star schema built by two Lakeflow Declarative Pipelines. Gold reads only `silv
 
 ### Governance
 
-`01_gold_governance` applies the policies through secure views `gold.v_*`, because the pipelines own the Gold tables.
-- **Row filter:** `gold.region_filter`, driven by `gold.region_access`. The groups `data_engineers`, `executives`, `admins` and `analysts` map to `ALL`. Add a regional manager with the notebook parameters.
-- **Masks:** `gold.mask_pii` shows PII in clear only to data engineers and admins; `gold.mask_financial` hides cost, profit and margin from analysts.
-- **Tags:** `classification` takes `PII`, `FINANCIAL`, `INTERNAL` or `PUBLIC`.
-- **Grants:** readers get `SELECT` on the views only.
+`03_gold_views` applies the policies through one dynamic secure view `gold.v_*` per Gold table, because the pipelines own the Gold tables and a pipeline table cannot take a per-viewer filter. The views are plain views, not pipeline tables: they re-run their filter for whoever queries them. **Dashboards and persona tests read only these views.** Run it as a Data Engineer or Admin, because the views run with the rights of their owner.
+
+| Rule | Who | Result |
+|---|---|---|
+| Personal data (PII) | `Data Engineers`, `Admins` | clear values; everyone else sees `***MASKED***` (a masked date is empty) |
+| Financial data (cost, profit, margin) | `Data Engineers`, `Admins`, `Executives`, `Regional Managers` | clear values; `Analysts` see an empty value |
+| Region rows | `Data Engineers`, `Admins`, `Executives`, `Analysts` | every region |
+| Region rows | anyone else (regional managers) | only the regions mapped to them, or to a group they belong to, in `gold.region_access` |
+| Company-wide tables (no region column) | same as "every region" | a regional manager gets no rows, because a company total would reveal the other regions |
+
+- **Region-mapping table:** `gold.region_access` has one row per principal (a user email or an account group) and the `sales_region` it may see. The region groups `north_west` and `central_west` are added on every run. The widgets `regional_manager` and `regional_manager_region` add one test user.
+- **Business names:** the views use names like `Net Sales` and `Region`, and join the dimensions on the surrogate key, so a fact row keeps the dimension version valid on its date. A view has as many rows as its table before the region filter, and the notebook checks this.
+- **Grants:** `Executives`, `Analysts` and `Regional Managers` get `USE CATALOG`, `USE SCHEMA` and `SELECT` on the views only, never on the Gold tables or `region_access`.
+- **Not done yet:** governed tags (`PII`, `FINANCIAL`, `CONFIDENTIAL`, `INTERNAL`, `PUBLIC`) and native Unity Catalog row filters or column masks. The rules above are dynamic views, which the project allows as a fallback.
+- `01_gold_governance` is the earlier version of this layer (SQL functions `region_filter`, `mask_pii`, `mask_financial`). It creates views with the same names, so do not run it after `03_gold_views`.
 
 ## Testing
 
