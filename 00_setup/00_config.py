@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # 00_config: shared Bronze settings
 # MAGIC Loaded by every notebook with `%run`. Defines names, reads secrets from the Key Vault backed scope and points Spark at ADLS. Creates nothing.
@@ -7,9 +11,9 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "capstone_db_ws", "Catalog")
-dbutils.widgets.text("secret_scope", "keyvault", "Key Vault backed secret scope")
-dbutils.widgets.text("storage_account", "", "ADLS storage account name")
+dbutils.widgets.text("catalog", "capstone_ws", "Catalog")
+dbutils.widgets.text("secret_scope", "keyvaultcap", "Key Vault backed secret scope")
+dbutils.widgets.text("storage_account", "stcapstone1", "ADLS storage account name")
 dbutils.widgets.text("landing_container", "landing", "Container with the CSV landing folders")
 
 CATALOG        = dbutils.widgets.get("catalog").strip()
@@ -39,7 +43,11 @@ def secret(name):
 
 
 # Storage access: the account key comes from Key Vault and is only set on this Spark session
-spark.conf.set(f"fs.azure.account.key.{STORAGE_ACCOUNT}.dfs.core.windows.net", secret("access-key"))
+try:
+    spark.conf.set(f"fs.azure.account.key.{STORAGE_ACCOUNT}.dfs.core.windows.net", secret("access-key"))
+except Exception:
+    print(f"⚠ Account-key auth unavailable on this compute. "
+          f"Ensure a UC external location covers abfss://*@{STORAGE_ACCOUNT}.dfs.core.windows.net")
 
 
 def abfss(container, path=""):

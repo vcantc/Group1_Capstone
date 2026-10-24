@@ -10,7 +10,7 @@
 # COMMAND ----------
 
 # DBTITLE 1,Load shared config
-# MAGIC %run ./00_config $storage_account="stcap"
+# MAGIC %run ./00_config $storage_account="stcapstone1"
 
 # COMMAND ----------
 

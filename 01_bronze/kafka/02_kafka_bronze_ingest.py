@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # 02_kafka_bronze_ingest: Confluent Kafka to Bronze
 # MAGIC Reads the topics `online_orders` and `store_inventory_events` over SASL_SSL (TLS) and appends every message as it arrived: the raw text in `_raw_payload` plus Kafka key, topic, partition, offset and timestamp. Nothing is parsed or dropped, so malformed messages are kept; Silver parses, validates and removes duplicates.
@@ -8,7 +12,7 @@
 
 # COMMAND ----------
 
-# MAGIC %run ../../00_setup/00_config
+# MAGIC %run ../../00_setup/00_config $storage_account="stcapstone1"
 
 # COMMAND ----------
 

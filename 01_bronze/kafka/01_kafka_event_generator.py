@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # 01_kafka_event_generator: source simulator (not ingestion, never scheduled)
 # MAGIC Plays the online store: every second it publishes new `online_orders` and `store_inventory_events` messages to Confluent Kafka, using the real IDs in `master_ids.json`.
